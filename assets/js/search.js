@@ -3,12 +3,39 @@
   var Academy = global.Academy = global.Academy || {};
   var esc = Academy.util.escapeHtml;
 
+  /* 行内 LaTeX → 可读纯文本：让摘要片段不出现源码，也让 d_model、α 这类检索词能命中 */
+  var TEX_SYMBOLS = {
+    alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε', eta: 'η', theta: 'θ', kappa: 'κ',
+    lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ', phi: 'φ', varphi: 'φ', chi: 'χ',
+    psi: 'ψ', omega: 'ω', Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+    times: '×', cdot: '·', div: '÷', pm: '±', approx: '≈', sim: '~', le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠',
+    ll: '≪', gg: '≫', 'in': '∈', notin: '∉', subset: '⊂', subseteq: '⊆', cup: '∪', cap: '∩', sum: 'Σ', prod: '∏',
+    sqrt: '√', partial: '∂', nabla: '∇', infty: '∞', propto: '∝', to: '→', rightarrow: '→', leftarrow: '←', Rightarrow: '⇒',
+    odot: '⊙', oplus: '⊕', succ: '≻', ell: 'ℓ', ldots: '…', dots: '…', cdots: '…', prime: '′',
+    mid: '|', lvert: '|', rvert: '|', lVert: '‖', rVert: '‖', bmod: ' mod ',
+    quad: ' ', qquad: ' ', left: '', right: '', big: '', Big: '', bigl: '', bigr: '', limits: '',
+    hat: '', bar: '', tilde: ''
+  };
+  function texToText(tex) {
+    return String(tex)
+      .replace(/\\(?:text|mathrm|mathbb|mathbf|mathcal|mathit|operatorname\*?)\{([^{}]*)\}/g, '$1')
+      .replace(/([_^])\{([^{}]*)\}/g, '$1$2')
+      .replace(/\\sqrt\{([^{}]*)\}/g, '√$1')
+      .replace(/\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}/g, '$1/$2')
+      .replace(/\\([a-zA-Z]+)\*?/g, function (m, name) {
+        return Object.prototype.hasOwnProperty.call(TEX_SYMBOLS, name) ? TEX_SYMBOLS[name] : name;
+      })
+      .replace(/\\([_%&#$])/g, '$1')
+      .replace(/\\[^a-zA-Z]/g, ' ')
+      .replace(/[{}]/g, '');
+  }
   function stripMarkdown(s) {
     return String(s || '')
       .replace(/\x60{3}[\s\S]*?\x60{3}/g, ' ')
       .replace(/\x60([^\x60]*)\x60/g, '$1')
+      .replace(/\$([^$\n]+)\$/g, function (m, tex) { return texToText(tex); })
       .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-      .replace(/[*_#>|]/g, ' ')
+      .replace(/[*#>|]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
   }
@@ -19,15 +46,15 @@
         { w: 12, t: c.title_zh || '' },
         { w: 7, t: (c.tags || []).join(' ') },
         { w: 6, t: (c.moduleTitle || '') + ' ' + (c.moduleTitleZh || '') + ' ' + (c.moduleTitle || '') },
-        { w: 5, t: c.summary || '' },
-        { w: 4, t: (c.learning_objectives || []).join(' ') },
+        { w: 5, t: stripMarkdown(c.summary) },
+        { w: 4, t: (c.learning_objectives || []).map(stripMarkdown).join(' ') },
         { w: 4, t: (c.sections || []).map(function (s) { return s.title || ''; }).join(' ') },
         { w: 1, t: (c.sections || []).map(function (s) { return stripMarkdown(s.content); }).join(' ') }
       ];
       return {
         course: c,
         fields: fields.map(function (f) { return { w: f.w, t: String(f.t).toLowerCase() }; }),
-        plain: [c.summary || '', (c.sections || []).map(function (s) { return stripMarkdown(s.content); }).join(' ')].join(' ')
+        plain: [stripMarkdown(c.summary), (c.sections || []).map(function (s) { return stripMarkdown(s.content); }).join(' ')].join(' ')
       };
     });
   }
