@@ -5,7 +5,7 @@
 面向具有 C++、算法基础和一定软件开发经验的学习者的个人 AI 技术学习平台。它不是静态知识目录，而是一套**原生 HTML / CSS / JavaScript、无后端、无外网依赖、可离线运行、可持续扩充**的交互式课程系统。
 
 - **8 大知识模块 · 120 门课程**（37 门 Flagship 深度示范课 + 83 门 Standard 完整标准课）
-- **约 35.1 万中文字符**的真实课程正文，每门课 11 节；配套 **667 段代码、221 个公式卡、120 张流程图**、**497 条已核验引用**（261 个唯一 URL）
+- **约 35.4 万中文字符**的真实课程正文，每门课 11 节；配套 **163 段代码、221 个公式卡、120 张流程图**、**497 条已核验引用**（261 个唯一 URL）
 - 全量 120 门课程在真实 Chrome 中完成渲染验收；端到端验收 **29 / 29 通过**，控制台错误 0、外部网络请求 0
 - 课程数据与 UI 完全分离：完善一门课只需修改对应的 `data/<module>.json`，无需改前端代码
 
@@ -42,15 +42,15 @@ python -m http.server 4173
 
 | # | 模块 | 课程数 | Flagship | 中文正文 | 建议先学的深度课 | 学完能做什么 |
 |---|---|---:|---:|---:|---|---|
-| 01 | LLM Fundamentals · 大语言模型基础 | 16 | 4 | 42,855 | Attention Mechanism、Self-Attention、Transformer Architecture、Sampling & Decoding | 手推缩放点积注意力与多头注意力，解释一次自回归生成全过程 |
-| 02 | Inference Optimization · 推理优化 | 16 | 5 | 42,190 | Prefill & Decode、KV Cache、PagedAttention、Continuous Batching、FlashAttention | 为给定 SLA 选择缓存、批处理、量化与并行方案并估算收益 |
-| 03 | AI Agent Engineering · 智能体工程 | 16 | 5 | 48,491 | Tool Use、Model Context Protocol、Agent Loop、Context Engineering、Harness Engineering | 设计带工具、记忆、评估与错误恢复的 Agent，说明失效边界 |
-| 04 | RAG & Knowledge Retrieval · RAG 与知识检索 | 12 | 5 | 35,137 | Hybrid Search、Rerankers、RAG Architecture、Advanced RAG、Retrieval Evaluation | 搭建混合检索与重排流水线，用 Recall、MRR、nDCG 定位问题 |
-| 05 | Model Training & Alignment · 模型训练与对齐 | 15 | 6 | 56,692 | Pre-training、Post-training、RLHF、PPO、DPO、LoRA | 解释训练阶段的数据、目标函数与算力取舍，选择微调方案 |
-| 06 | AI Infrastructure · AI 基础设施 | 16 | 4 | 39,544 | PyTorch Internals、CUDA Programming、NCCL、Distributed Training | 分析 GPU Kernel、集合通信与分布式训练/推理的关键路径 |
-| 07 | Performance & Cost Optimization · 性能与成本优化 | 15 | 4 | 42,380 | TTFT、FLOPS & Roofline、LLM Benchmarking、Bottleneck Analysis | 设计可复现压测、读懂 Profiling、建立延迟—吞吐—成本模型 |
-| 08 | AI Industry & Research · AI 行业与前沿研究 | 14 | 4 | 43,608 | Scaling Laws、Reasoning Models、Test-Time Compute、Benchmark Contamination | 辨别成熟技术与研究前沿，独立阅读论文并评估证据强度 |
-| | **合计** | **120** | **37** | **350,897** | | |
+| 01 | LLM Fundamentals · 大语言模型基础 | 16 | 4 | 43,223 | Attention Mechanism、Self-Attention、Transformer Architecture、Sampling & Decoding | 手推缩放点积注意力与多头注意力，解释一次自回归生成全过程 |
+| 02 | Inference Optimization · 推理优化 | 16 | 5 | 42,729 | Prefill & Decode、KV Cache、PagedAttention、Continuous Batching、FlashAttention | 为给定 SLA 选择缓存、批处理、量化与并行方案并估算收益 |
+| 03 | AI Agent Engineering · 智能体工程 | 16 | 5 | 49,231 | Tool Use、Model Context Protocol、Agent Loop、Context Engineering、Harness Engineering | 设计带工具、记忆、评估与错误恢复的 Agent，说明失效边界 |
+| 04 | RAG & Knowledge Retrieval · RAG 与知识检索 | 12 | 5 | 35,266 | Hybrid Search、Rerankers、RAG Architecture、Advanced RAG、Retrieval Evaluation | 搭建混合检索与重排流水线，用 Recall、MRR、nDCG 定位问题 |
+| 05 | Model Training & Alignment · 模型训练与对齐 | 15 | 6 | 56,997 | Pre-training、Post-training、RLHF、PPO、DPO、LoRA | 解释训练阶段的数据、目标函数与算力取舍，选择微调方案 |
+| 06 | AI Infrastructure · AI 基础设施 | 16 | 4 | 40,056 | PyTorch Internals、CUDA Programming、NCCL、Distributed Training | 分析 GPU Kernel、集合通信与分布式训练/推理的关键路径 |
+| 07 | Performance & Cost Optimization · 性能与成本优化 | 15 | 4 | 42,720 | TTFT、FLOPS & Roofline、LLM Benchmarking、Bottleneck Analysis | 设计可复现压测、读懂 Profiling、建立延迟—吞吐—成本模型 |
+| 08 | AI Industry & Research · AI 行业与前沿研究 | 14 | 4 | 43,801 | Scaling Laws、Reasoning Models、Test-Time Compute、Benchmark Contamination | 辨别成熟技术与研究前沿，独立阅读论文并评估证据强度 |
+| | **合计** | **120** | **37** | **354,023** | | |
 
 每门课程按统一 Schema 组织（概述、动机、核心原理、架构与流程、工程实现、实际应用、优缺点、关联知识、动手实践、面试问题、延伸阅读），不同领域按自身特点采用不同教学方式：Attention 强调公式与张量形状，KV Cache/PagedAttention 强调显存账本，CUDA/NCCL 强调线程模型、内存层级与通信原语，RAG/Agent 强调流水线、失败模式与评估。
 
@@ -62,12 +62,12 @@ python -m http.server 4173
 |---|---:|
 | 模块 / 课程 | 8 / 120 |
 | Flagship / Standard | 37 / 83 |
-| 中文字符总数 | 350,897 |
-| 全库单课中文字符范围 | 2,097 – 4,555 |
-| 代码围栏（python / cpp / text 等） | 667 |
+| 中文字符总数 | 354,023 |
+| 全库单课中文字符范围 | 2,130 – 4,562 |
+| 代码围栏（python / cpp / text 等） | 163 |
 | 公式围栏 `math` | 221 |
 | 流程图 `diagram` | 120（每课至少 1 张） |
-| 内部课程链接 `course:<id>` | 926 |
+| 内部课程链接 `course:<id>` | 929 |
 | 参考文献条目 | 497（paper 344 / docs 115 / engineering 31 / book 7） |
 | 去重引用 URL | 261（165 个 arXiv 编号 + 95 个非 arXiv 页面/DOI + 1 个 info 页） |
 

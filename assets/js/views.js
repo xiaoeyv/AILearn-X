@@ -137,7 +137,7 @@
         '<div class="course-row-main"><div class="course-row-title"><a href="#/course/' + esc(c.id) + '">' + esc(c.title_zh) + '</a>' +
         (isDone ? '<span class="done-mark" title="已完成">' + icon('check', 'icon-sm') + '</span>' : '') + '</div>' +
         '<div class="course-row-sub">' + esc(c.title) + '</div>' +
-        '<p class="course-row-summary">' + esc(c.summary || '') + '</p>' +
+        '<p class="course-row-summary">' + md.inline(c.summary || '') + '</p>' +
         '<div class="course-row-meta">' + tierBadge(c) + diffBadge(c) + timeBadge(c) + tagsHtml(c) + '</div></div>' +
         '<div class="course-row-actions">' + bookmarkBtn(c, true) + completeBtn(c, true) +
         '<a class="icon-btn" href="#/course/' + esc(c.id) + '" aria-label="阅读 ' + esc(c.title_zh) + '" title="阅读课程">' + icon('arrow-right', 'icon-sm') + '</a></div></div>';
@@ -194,11 +194,11 @@
       '<h1 class="course-title">' + esc(c.title_zh) + '</h1><div class="course-subtitle">' + esc(c.title) + '</div>' +
       '<div class="meta-row">' + tierBadge(c) + diffBadge(c) + timeBadge(c) + tagsHtml(c) + '</div>' +
       '<div class="course-actions">' + bookmarkBtn(c) + completeBtn(c) + '<button type="button" class="btn btn-ghost" data-action="open-search">' + icon('search', 'icon-sm') + '搜索其他课程</button></div>' +
-      '<p class="course-summary">' + esc(c.summary || '') + '</p></header>';
+      '<p class="course-summary">' + md.inline(c.summary || '') + '</p></header>';
 
     if ((c.learning_objectives || []).length) {
       html += '<section class="objectives"><h2>' + icon('target', 'icon-sm') + '学习目标</h2><ul>' + c.learning_objectives.map(function (o) {
-        return '<li>' + icon('check', 'icon-sm') + '<span>' + esc(o) + '</span></li>';
+        return '<li>' + icon('check', 'icon-sm') + '<span>' + md.inline(o) + '</span></li>';
       }).join('') + '</ul></section>';
     }
     html += '<details class="toc-toggle"><summary>' + icon('list', 'icon-sm') + '本页目录（' + sections.length + ' 节）' + icon('chevron-down', 'icon-sm') + '</summary><div class="mobile-toc">' + tocLinks('') + '</div></details>';
@@ -220,7 +220,7 @@
         var url = /^https?:\/\//i.test(ref.url || '') ? ref.url : '';
         html += '<div class="ref-item"><span class="ref-kind">' + esc(ref.kind || 'docs') + '</span><div class="ref-main">' +
           '<div class="ref-title">' + (url ? '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(ref.title) + icon('external', 'icon-sm') + '</a>' : esc(ref.title)) + '</div>' +
-          (ref.note ? '<p class="ref-note">' + esc(ref.note) + '</p>' : '') + '</div></div>';
+          (ref.note ? '<p class="ref-note">' + md.inline(ref.note) + '</p>' : '') + '</div></div>';
       });
       html += '</section>';
     }

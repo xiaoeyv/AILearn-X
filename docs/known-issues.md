@@ -17,7 +17,7 @@
 
 1. **纯本地静态站点**：没有后端、账号系统、云同步或跨设备进度。学习进度、收藏、笔记与主题保存在当前浏览器的 `localStorage`（键 `alx:v1:state`）；清除站点数据/隐私模式关闭后会丢失。
 2. **来源隔离**：`file://` 直接打开与 `http://localhost` 访问属于不同的 LocalStorage 来源，学习记录不会自动互通；请固定使用一种方式访问。
-3. **离线 bundle 需要手动同步**：用静态服务器时修改 `data/*.json` 刷新即可；`file://` 读取生成的 `data/bundle.js`（当前约 2.01 MB）。每次改完课程 JSON 后需要运行 `node scripts/build-bundle.mjs` 与 `node scripts/verify-bundle.mjs`（当前已同步，diffs 0）。忘记重建会导致离线模式仍显示旧内容。
+3. **离线 bundle 需要手动同步**：用静态服务器时修改 `data/*.json` 刷新即可；`file://` 读取生成的 `data/bundle.js`（当前约 2.10 MB）。每次改完课程 JSON 后需要运行 `node scripts/build-bundle.mjs` 与 `node scripts/verify-bundle.mjs`（当前已同步，diffs 0）。忘记重建会导致离线模式仍显示旧内容。
 4. **E2E 依赖本机环境**：`scripts/e2e.mjs` 使用 `playwright-core` 与本机 Chrome（自动探测常见路径，可用 `CHROME_PATH` 指定）；`playwright-core` 未随项目打包。若换机器运行，需先确保环境有该包与浏览器，或仅在已配置环境运行。无浏览器环境仍可运行 `validate-content.mjs`、`build-bundle.mjs`、`verify-bundle.mjs`。
 5. **未做真机与读屏软件实测**：响应式验收基于真实 Chrome 的 1440 / 1024 / 768 / 390px 视口（含移动端触摸模拟上下文）；未在 iOS Safari、Android 真机、Firefox、Safari 桌面或 NVDA/VoiceOver 上逐一实机测试。使用了标准 Web API 与本地资源，跨浏览器风险较低但未声称已验证所有浏览器。
 
@@ -27,7 +27,7 @@
 2. **提交后代码改动**：审核后对 Docker/Triton/NCCL、PagedAttention/FlashAttention、attention 数值、top-p 文本等进行了修订，原作者均自跑修改后的代码/数值；独立复审结论见审核报告第 14 节。未在 GPU/Linux 集群上额外实跑硬件相关示例。
 3. **引用链接时效**：497 条引用、261 个唯一 URL 在 2026-12-17 经 arXiv API、HTTP/页面标题与 Crossref DOI 元数据核验存在且标题匹配；外部网页未来可能改版、重定向或失效。引用 `note` 中建议重点阅读的章节未逐篇与论文全文比对。
 4. **Markdown 子集**：渲染器按 `docs/content-schema.md` 支持受限子集（无嵌套列表、无图片语法、公式以 `math` 围栏的 LaTeX 经本地 KaTeX 渲染展示、流程图以 `diagram` 等宽卡展示），不是完整 CommonMark/GFM 实现。表格渲染已按最大列数保留多余列（不再静默截断），课程校验也会阻止表格列数不一致。行内公式以 `$...$` 包裹的 LaTeX 经同样本地化的 KaTeX 渲染，不产生外部依赖。
-5. **课程数量与层级**：实际交付 120 门课程（37 门 Flagship 深度示范课 + 83 门 Standard 完整标准课），并非每门课都按旗舰级篇幅撰写；但所有 120 门均为真实完整正文（11 节齐全、每课至少 1 张流程图、可运行/可复现代码、引用真实），全库最少中文课为 2,097 字、Flagship 最少 2,673 字，无占位或空壳课程。
+5. **课程数量与层级**：实际交付 120 门课程（37 门 Flagship 深度示范课 + 83 门 Standard 完整标准课），并非每门课都按旗舰级篇幅撰写；但所有 120 门均为真实完整正文（11 节齐全、每课至少 1 张流程图、可运行/可复现代码、引用真实），全库最少中文课为 2,130 字、Flagship 最少 2,699 字，无占位或空壳课程。
 6. **尚未定论的研究内容**：AGI、模型崩溃、test-time compute、新兴架构等主题已按审核要求标注研究状态/证据边界，但不同论文结论可能变化，课程不能替代最新论文阅读与官方文档核对。
 
 ## 4. 设计上不做的事项（非缺陷）

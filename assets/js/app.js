@@ -154,7 +154,7 @@
       html += picks.map(function (c, i) {
         return '<a class="search-result" role="option" aria-selected="false" data-result-index="' + i + '" href="#/course/' + esc(c.id) + '">' +
           '<div class="result-top"><span class="result-module"><span class="dot" ' + dotStyle(c._module) + '></span>' + esc(c._module.title_zh) + '</span><span class="result-sub">Flagship</span></div>' +
-          '<div class="result-title">' + esc(c.title_zh) + '</div><div class="result-snippet">' + esc(c.summary || '') + '</div></a>';
+          '<div class="result-title">' + esc(c.title_zh) + '</div><div class="result-snippet">' + Academy.markdown.inline(c.summary || '') + '</div></a>';
       }).join('');
       html += '<div class="search-group-label">全部模块</div><div style="padding:4px 12px 10px;display:flex;gap:6px;flex-wrap:wrap">' +
         data.modules.map(function (m) { return '<a class="badge" href="#/module/' + esc(m.id) + '">' + esc(m.title_zh) + '</a>'; }).join('') + '</div>';
@@ -277,7 +277,7 @@
     if (!open) return;
     var input = document.getElementById('search-input');
     if (e.key === 'ArrowDown') { e.preventDefault(); setSelected(selectedIndex + 1); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); setSelected(selectedIndex - 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setSelected(selectedIndex < 0 ? -1 : selectedIndex - 1); }
     else if (e.key === 'Enter' && selectedIndex >= 0 && searchResults[selectedIndex]) {
       e.preventDefault();
       var id = searchResults[selectedIndex];
