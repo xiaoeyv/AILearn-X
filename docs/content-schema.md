@@ -74,7 +74,7 @@
 
 - 段落：空行分隔。
 - 小标题：以三个井号加空格开头（如 `### 问题一`）；不要使用一级、二级或四级标题。
-- 粗体：`**文本**`；斜体：`*文本*`；行内代码：用反引号包裹（代码标识符、路径、命令等）；行内公式：用 `$...$` 包裹 LaTeX（示例：`$x_i$` 渲染为 KaTeX 行内公式）；展示型公式统一用 `math` 围栏写 LaTeX，不要使用 `$$...$$`。
+- 粗体：`**文本**`；斜体：`*文本*`；行内代码：用反引号包裹（代码标识符、路径、命令等）；行内公式：用 `$...$` 包裹 LaTeX（示例：`$x_i$` 渲染为 KaTeX 行内公式）；`summary`、`learning_objectives`、`references[].note` 同样支持行内语法；展示型公式统一用 `math` 围栏写 LaTeX，不要使用 `$$...$$`。
 - 无序列表：`- 项目`；有序列表：`1. 项目`；列表项可包含行内代码和粗体，不支持嵌套列表。
 - 引用或提示：`> **研究状态：** ...`（每行一个大于号加空格，渲染为 callout 样式）。
 - 表格：GFM 管道表格，表头下一行必须有分隔行（`|---|---|---|`）。单元格内不要放代码围栏或竖线字符。
@@ -94,14 +94,17 @@
 公式与流程图使用相同的三反引号围栏，语言标签分别为 `math` 与 `diagram`：
 
 ```math
-KV_bytes = 2 × layers × kv_heads × head_dim × seq_len × batch × bytes_per_elem
+\begin{aligned}
+\text{KV}_{\text{bytes}} &= 2 \times L \times h_{\text{kv}} \times d_{\text{head}} \\
+&\quad \times s \times B \times \text{bytes\_per\_elem}
+\end{aligned}
 ```
 
 ```diagram
 Request ──▶ Tokenize ──▶ Prefill (并行处理全部输入) ──▶ Decode 循环 ──▶ Stream tokens
 ```
 
-- `math` 围栏的 LaTeX 由 KaTeX 渲染为独立公式卡片（不执行代码高亮）；每行尽量不超过 90 个字符，复杂推导拆成多个公式块并配文字解释。
+- `math` 围栏的 LaTeX 由 KaTeX 渲染为独立公式卡片（不执行代码高亮）；每行尽量不超过 90 个字符，复杂推导拆成多个公式块并配文字解释。多行公式用 `aligned` 环境，**每行末尾必须写 `\\` 换行**，并在 `=` 处用 `&` 对齐；多字母下标写成 `T_{\text{prefill}}`，不要写 `T_prefill`（只有首字母会进下标）。
 - `diagram` 围栏渲染为等宽流程图卡片；使用箭头 `──▶`、`│`、`▼`、`┌─┐` 等 Unicode 制表符；每行建议不超过 86 个显示列，避免截断。每个 `architecture` 必须有至少一个 diagram。
 - 代码块内容中若需展示反引号，不要嵌套三个反引号；避免在代码中写 script 结束标签。
 
