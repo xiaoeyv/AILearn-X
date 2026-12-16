@@ -1,0 +1,134 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-12-17",
+  "site": {
+    "name": "AILearn-X",
+    "short_name": "ALX",
+    "tagline": "从第一性原理，到生产级 AI 系统",
+    "description": "为有 C++、算法与软件工程基础的学习者设计的个人 AI 技术学习系统：8 大知识模块、真实课程正文、可离线运行、学习进度可持久化。"
+  },
+  "data_base": "data/",
+  "difficulty_levels": [
+    {
+      "id": "beginner",
+      "label": "入门",
+      "description": "具备基础编程经验即可开始"
+    },
+    {
+      "id": "intermediate",
+      "label": "进阶",
+      "description": "需要先完成前置课程"
+    },
+    {
+      "id": "advanced",
+      "label": "高级",
+      "description": "涉及系统设计、数学推导或研究前沿"
+    }
+  ],
+  "modules": [
+    {
+      "id": "llm-fundamentals",
+      "number": "01",
+      "order": 1,
+      "title": "LLM Fundamentals",
+      "title_zh": "大语言模型基础",
+      "short_title": "模型基础",
+      "file": "data/llm-fundamentals.json",
+      "accent": "#2563EB",
+      "icon": "layers",
+      "description": "从神经网络到 Transformer 与自回归解码，建立大模型的第一性原理。",
+      "outcome": "能够手推 Attention，解释一次 LLM 前向生成的全过程。"
+    },
+    {
+      "id": "inference-optimization",
+      "number": "02",
+      "order": 2,
+      "title": "Inference Optimization",
+      "title_zh": "推理优化",
+      "short_title": "推理优化",
+      "file": "data/inference-optimization.json",
+      "accent": "#0D9488",
+      "icon": "zap",
+      "description": "理解 Prefill/Decode、KV Cache、PagedAttention 与并行策略，把模型真正跑快。",
+      "outcome": "能够为给定 SLA 选择缓存、批处理、量化与并行方案，并估算收益。"
+    },
+    {
+      "id": "agent-engineering",
+      "number": "03",
+      "order": 3,
+      "title": "AI Agent Engineering",
+      "title_zh": "智能体工程",
+      "short_title": "智能体工程",
+      "file": "data/agent-engineering.json",
+      "accent": "#EA580C",
+      "icon": "bot",
+      "description": "从 Agent Loop、工具调用到 MCP、Harness 与上下文工程，构建可靠的智能体系统。",
+      "outcome": "能够设计带工具、记忆、评估与错误恢复的 Agent，并清楚其失效边界。"
+    },
+    {
+      "id": "rag",
+      "number": "04",
+      "order": 4,
+      "title": "RAG & Knowledge Retrieval",
+      "title_zh": "RAG 与知识检索",
+      "short_title": "RAG 检索",
+      "file": "data/rag.json",
+      "accent": "#7C3AED",
+      "icon": "search",
+      "description": "掌握切分、向量与关键词检索、重排及评估，设计可验证的知识增强系统。",
+      "outcome": "能够搭建混合检索与重排流水线，并用召回率、nDCG 等指标定位问题。"
+    },
+    {
+      "id": "model-training",
+      "number": "05",
+      "order": 5,
+      "title": "Model Training & Alignment",
+      "title_zh": "模型训练与对齐",
+      "short_title": "训练对齐",
+      "file": "data/model-training.json",
+      "accent": "#DB2777",
+      "icon": "sliders",
+      "description": "覆盖预训练、SFT、RLHF/DPO、LoRA 与后训练，理解模型能力如何被塑造。",
+      "outcome": "能够解释各训练阶段的数据、目标函数与算力取舍，并选择适配的微调方案。"
+    },
+    {
+      "id": "infrastructure",
+      "number": "06",
+      "order": 6,
+      "title": "AI Infrastructure",
+      "title_zh": "AI 基础设施",
+      "short_title": "AI 基础设施",
+      "file": "data/infrastructure.json",
+      "accent": "#0284C7",
+      "icon": "server",
+      "description": "深入 PyTorch、CUDA、NCCL、RDMA 与集群调度，理解算力如何转化为模型能力。",
+      "outcome": "能够分析 GPU Kernel、集合通信与分布式训练/推理系统的关键路径。"
+    },
+    {
+      "id": "performance",
+      "number": "07",
+      "order": 7,
+      "title": "Performance & Cost Optimization",
+      "title_zh": "性能与成本优化",
+      "short_title": "性能成本",
+      "file": "data/performance.json",
+      "accent": "#CA8A04",
+      "icon": "gauge",
+      "description": "用 TTFT、TPOT、吞吐、显存与 Roofline 建模，系统定位瓶颈并控制单位成本。",
+      "outcome": "能够设计可复现的压测，读懂 Profiling，建立延迟—吞吐—成本模型。"
+    },
+    {
+      "id": "ai-research",
+      "number": "08",
+      "order": 8,
+      "title": "AI Industry & Research",
+      "title_zh": "AI 行业与前沿研究",
+      "short_title": "行业前沿",
+      "file": "data/ai-research.json",
+      "accent": "#4F46E5",
+      "icon": "compass",
+      "description": "追踪 Scaling Laws、推理模型、多模态与安全，建立阅读论文和判断趋势的方法。",
+      "outcome": "能够辨别成熟技术与研究前沿，独立阅读论文并评估证据强度。"
+    }
+  ]
+}

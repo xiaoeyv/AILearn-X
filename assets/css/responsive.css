@@ -1,0 +1,69 @@
+/* AILearn-X · 响应式与主题细节 */
+/* 平板：900–1179px，隐藏右侧栏，目录折叠到文章顶部 */
+@media (max-width: 1179px) {
+  .course-layout { grid-template-columns: 230px minmax(0, 1fr); gap: 22px; padding: 0 22px; }
+  .course-toc { display: none; }
+  .toc-toggle { display: block; margin: 0 0 24px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+  .toc-toggle > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 9px 16px; cursor: pointer; font-size: 13.5px; font-weight: 600; list-style: none; }
+  .toc-toggle > summary::-webkit-details-marker { display: none; }
+  .toc-toggle > summary .icon { transition: transform var(--dur); }
+  .toc-toggle[open] > summary .icon { transform: rotate(180deg); }
+  .mobile-toc { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 2px 14px; padding: 4px 16px 16px; border-top: 1px solid var(--border); }
+  .mobile-toc a { padding: 6px 4px; color: var(--text-2); font-size: 12.5px; border-bottom: 1px solid var(--border); }
+  .mobile-toc a:hover { color: var(--accent); }
+  .mobile-toc a.is-sub { padding-left: 18px; color: var(--text-3); }
+  .module-grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+  .two-col { grid-template-columns: 1fr; }
+}
+/* 移动端：< 900px，左侧导航改为抽屉，课程页单栏 */
+@media (max-width: 899px) {
+  .topbar-menu { display: inline-flex; }
+  .topnav { display: none; }
+  .brand-text { font-size: 13.5px; }
+  .search-trigger span, .search-trigger kbd { display: none; }
+  .search-trigger { width: 38px; justify-content: center; padding: 0; }
+  .page { padding: 26px 20px 52px; }
+  .hero-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat { padding: 13px 14px; }
+  .stat-value { font-size: 22px; }
+  .course-layout { display: block; padding: 0 20px; }
+  .course-sidebar { position: fixed; top: var(--topbar-h); left: 0; bottom: 0; z-index: 80; width: min(300px, 84vw); max-height: none; padding: 20px 16px 40px; border-right: 1px solid var(--border); background: var(--bg); box-shadow: var(--shadow-2); transform: translateX(-102%); visibility: hidden; transition: transform var(--dur), visibility 0s linear var(--dur); }
+  .course-sidebar.is-open { transform: none; visibility: visible; transition: transform var(--dur), visibility 0s; }
+  .course-article { padding: 24px 0 56px; }
+  .course-row { flex-wrap: wrap; }
+  .course-row-actions { width: 100%; justify-content: flex-end; }
+  .site-footer { padding: 24px 20px 36px; }
+  .pager { gap: 8px; }
+  .modal { padding-top: 6vh; }
+  .search-panel { max-height: 86vh; }
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px; }
+  .topbar-inner { padding: 0 14px; gap: 10px; }
+  .brand-text { display: none; }
+  .page { padding: 20px 16px 44px; }
+  .hero { padding: 8px 0 26px; }
+  .hero h1 { font-size: 29px; }
+  .hero-actions { flex-direction: column; align-items: stretch; gap: 8px; }
+  .hero-actions .btn { flex: none; width: 100%; justify-content: center; white-space: nowrap; }
+  .module-hero { padding: 18px; }
+  .module-facts { gap: 16px; }
+  .course-row { padding: 13px 14px; gap: 10px; }
+  .course-index { width: 22px; }
+  .pager { grid-template-columns: 1fr; }
+  .pager-link.next { text-align: left; align-items: flex-start; }
+  .prose { font-size: 14.5px; }
+  .code-block pre, .diagram-card { font-size: 12px; padding: 12px; }
+  .math-card { padding: 12px; }
+  .prose th, .prose td { padding: 7px 9px; font-size: 12.5px; }
+  .search-foot { gap: 10px; }
+}
+/* 深色主题：装饰色仅用于小面积，文字保持高对比 */
+[data-theme="dark"] .module-icon { background: color-mix(in srgb, var(--module-accent) 18%, var(--surface)); }
+[data-theme="dark"] .module-card:hover { border-color: var(--border-strong); }
+[data-theme="dark"] .prose a { color: var(--accent); }
+[data-theme="dark"] .prose th { background: var(--surface-2); }
+.topbar-menu[hidden] { display: none !important; }
+@media (max-width: 420px) {
+  .hero h1 { font-size: 27px; }
+}

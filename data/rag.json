@@ -1,0 +1,1418 @@
+{
+  "schema_version": "1.0",
+  "module_id": "rag",
+  "courses": [
+    {
+      "id": "rag-embeddings",
+      "title": "Embeddings for Retrieval",
+      "title_zh": "检索嵌入",
+      "module_id": "rag",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 30,
+      "prerequisites": [
+        "embeddings"
+      ],
+      "tags": [
+        "双编码器",
+        "余弦相似度",
+        "对比学习",
+        "MTEB"
+      ],
+      "summary": "理解检索嵌入与通用嵌入的目标差异，掌握双编码器、对比损失与相似度度量，能够为一个检索任务选择并评估嵌入模型。",
+      "learning_objectives": [
+        "解释双编码器为何能离线索引文档、在线编码查询",
+        "推导对比学习损失并说明负样本的作用",
+        "计算余弦相似度与内积在归一化后的等价关系",
+        "用 MTEB 类基准的思路评估嵌入模型的检索质量",
+        "识别维度、归一化与各向异性对召回的影响"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "检索嵌入是把一段文本映射为固定维度的实数向量，使**语义相近的文本在向量空间里彼此靠近**，从而把「找相关文档」变成「找最近邻」。它与[嵌入表示](course:embeddings)中的通用词句向量同源，但目标更窄：不追求重建语言，只追求**排序质量**——相关文档的相似度必须高于不相关文档。\n一个具体数字：常见双编码器输出 768 维 `float32` 向量，单条占 768 × 4 = 3072 字节；100 万条文档仅原始向量就是 3.07 GB（约 2.86 GiB），这直接决定了[向量数据库](course:vector-databases)的索引选型。检索嵌入的输出通常做 L2 归一化，使向量落在单位超球面上，此时余弦相似度等于向量内积，可以用一次矩阵乘法完成打分。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "在词袋与倒排索引时代，查询「忘记登录凭据怎么办」与文档「密码重置流程」几乎没有词项重叠，词法检索会直接漏掉；反过来，「如何退款」里的高频词「如何」又会把大量无关文档拉进候选。根本痛点是**词汇鸿沟（lexical gap）**：字面相同不等于语义相关，字面不同不等于语义无关。\n第二种痛点是排序不可微、难优化：BM25 的词频 saturation 与 IDF 是固定公式，无法从「用户点了哪条结果」里学习领域语义。第三种是工程约束：生成模型无法把整个语料塞进上下文，必须在毫秒级从百万级文档中挑出几十条，这要求文档侧表示**可离线预计算并索引**，查询侧只做一次前向。\n失败模式也很明确：把生成模型的隐藏状态或词向量平均池化当作检索嵌入，往往出现各向异性（向量挤在窄锥里），任意两条的余弦都在 0.8 以上，排序几乎无区分度。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "**双编码器（bi-encoder）**用两个（常共享参数的）编码器分别产出查询向量与文档向量：\n\n```math\n\\begin{aligned} &q = f_q(query) \\in  \\mathbb{R}^d,   d = f_d(doc) \\in  \\mathbb{R}^d &sim(q, d) = (q \\cdot  d) / (\\|q\\| \\|d\\|) = \\hat{q} \\cdot  \\hat{d}  \\text{（当}\\hat{q}, \\hat{d} \\text{已}L2 \\text{归一化）} \\end{aligned}\n```\n其中 f_q / f_d 是编码器网络输出（常用 [CLS] 池化或均值池化），d 是嵌入维度，q̂ 表示 q/||q||。归一化后余弦退化为内积，因此批量打分就是矩阵乘 $D @ q$：D 的形状为 (N, d)，q 为 (d,)，结果是 (N,) 的全库分数，复杂度 O(N·d)。\n\n训练用**批内对比损失（InfoNCE）**，把「哪个文档该排前面」变成可微的分类问题：\n\n```math\nL_i = -\\operatorname{log}( \\operatorname{exp}(sim(q_i, d_i^+)/\\tau ) / \\sum _j \\operatorname{exp}(sim(q_i, d_j)/\\tau ) )\n```\n$d_i^+$ 是与查询 q_i 配对的正样本文档，分母遍历批内全部文档（含其他查询的正样本，即 in-batch negatives），τ 是温度超参数，控制分数分布的锐利程度：τ 越小，模型越被强迫拉开难负样本的差距。直觉上，这就是让正样本在批内 N 个候选中被 softmax 判为第 1 名。\n数值例子：τ = 0.05，正样本余弦 0.82、难负样本 0.79、易负样本 0.31。未除 τ 时 softmax 概率差距很小；除以 τ 后 logits 变成 16.4 / 15.8 / 6.2，正样本概率约 0.65，梯度会显著压低 0.79 的难负样本——这正是**难负样本挖掘**有效的原因。\n损失只约束相对次序，不约束绝对分数，所以嵌入分数不可跨模型、跨版本直接比较；这是融合多路召回时必须先做归一化或按秩融合的原因。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "训练期与推理期的数据流不同，必须分开看：\n\n```diagram\n训练: (q_i, d_i^+) ──▶ f_q / f_d ──▶ 归一化 ──▶ 批内相似度矩阵 (B×B)\n                                      │\n                                      ▼ InfoNCE(τ) + 难负样本\n                                  反向传播更新编码器\n推理: 语料 ──▶ f_d 离线编码 ──▶ 归一化 ──▶ 向量索引 (N×d)\n      查询 ──▶ f_q 在线编码 ──▶ 归一化 ──▶ ANN 近邻 ──▶ top-k 文档\n```\n组件职责：文档编码器在离线阶段一次性跑完全部语料并写入索引；查询编码器在在线阶段只跑一次前向；归一化层保证度量一致；索引负责近似最近邻搜索。时序上，文档向量与查询向量**必须来自同一版本的同一次训练**，否则空间不对齐，召回会无声地崩塌。\n工程上还要记录向量维度、池化方式、最大输入长度、是否归一化、模型版本号，作为索引的元数据；升级嵌入模型意味着全量重编码，不能只增量写入新文档。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "下面用纯标准库实现一个**可运行的检索嵌入接口原型**：字符 n-gram 哈希把文本投影到 d 维，L2 归一化后用矩阵乘做全库打分，并打印 top-2 与余弦分布。它是示意性嵌入（不具备真实语义泛化），但接口、归一化与打分路径与真实双编码器完全一致；用 `zlib.crc32` 而非内置 `hash` 保证跨进程确定性。\n\n```python\nimport math, zlib\nfrom collections import Counter\n\nDIM = 64\n\ndef embed(text, dim=DIM):\n    \"\"\"字符 3-gram 哈希投影 + L2 归一化，模拟 f_d / f_q 的输出。\"\"\"\n    v = [0.0] * dim\n    s = text.lower().replace(\" \", \"\")\n    grams = [s[i:i+3] for i in range(max(1, len(s) - 2))]\n    for g, cnt in Counter(grams).items():\n        v[zlib.crc32(g.encode(\"utf8\")) % dim] += cnt          # 哈希桶累加，等价于稀疏特征投影\n    norm = math.sqrt(sum(x * x for x in v)) or 1.0\n    return [x / norm for x in v]         # 归一化后 内积 == 余弦\n\ndef dot(a, b):\n    return sum(x * y for x, y in zip(a, b))\n\ndocs = [\n    \"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"显卡显存占用估算：KV 缓存与批量大小成正比\",\n    \"账号凭据找回：无法登录时如何重新设置口令\",\n    \"向量索引的召回率与延迟权衡\",\n]\nD = [embed(d) for d in docs]\nq = embed(\"忘记登录凭据怎么办\")\n\nscores = [dot(q, d) for d in D]          # 形状 (N,) 的全库打分，O(N*d)\nranked = sorted(range(len(docs)), key=lambda i: -scores[i])\nfor i in ranked[:2]:\n    print(f\"rank {ranked.index(i)+1}: cos={scores[i]:.3f}  {docs[i][:28]}\")\nprint(\"pairwise mean cos =\",\n      round(sum(dot(D[i], D[j]) for i in range(4) for j in range(i+1, 4)) / 6, 3))\nassert ranked[0] in (0, 2) and all(abs(x) <= 1.0 for x in scores)\nprint(\"OK\")\n```\n\n预期结果：$\\mathrm{rank} 1: \\cos=0.324$ 命中「账号凭据找回：无法登录时如何重新设置口令」，`rank 2` 余弦仅 0.082，与第一名有近 4 倍差距；`pairwise mean cos = 0.229`，最后打印 `OK`。两次运行输出完全一致，说明哈希确定；也请注意「密码重置流程」并未排第一——示意性字符哈希不具备真实语义泛化，这正是检索嵌入需要对比学习训练的原因。若把归一化那一行删掉，长文档的范数变大，打分会被长度主导——这正说明归一化不是可选装饰。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**企业文档问答**：把内部手册切成块后编码入库，查询只编码一次。配置上选 512 token 上限的通用中文/多语模型，d 取 768 或 1024；若语料含大量产品型号与编号，必须配合[关键词检索](course:keyword-search)，因为嵌入对精确串常常不敏感。\n**近似去重与聚类**：对同一语料复用文档向量，用余弦阈值（例如 0.92）合并近重复段落，减少索引体积与生成端冗余。注意阈值要在自有标注集上标定，不能直接照搬公开基准。\n**跨语言检索**：使用多语对齐的嵌入模型，让中文查询命中英文文档。此时要检查语言偏置：若中文查询总召回中文文档，说明对齐不足，应改用专门的多语检索模型并做语言分层评估。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方面 | 优势 | 代价与边界 |\n|---|---|---|\n| 语义泛化 | 缓解同义与词汇鸿沟 | 对精确编号、罕见专名、否定词易失效 |\n| 检索效率 | 文档可离线编码，ANN 支持百万级 | 全量重编码成本高，索引占显存/内存 |\n| 可学习性 | 对比学习可从领域点击数据获益 | 需要标注对或高质量难负样本，训练不稳定 |\n| 分数语义 | 归一化后内积即余弦，实现简单 | 分数不可跨模型比较，绝对阈值不可迁移 |\n| 隐私 | 向量可脱离原文存储 | 嵌入仍可被反演近似还原原文，非零风险 |\n\n常见误用：把余弦 0.75 当成「相关」的全局阈值；用生成模型的最后一层隐藏态做检索；在换模型后不清空旧索引；忽略最大输入长度导致长文档被静默截断。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[嵌入表示](course:embeddings)讲向量本身的构造与性质，本课聚焦**为排序优化**的训练目标与度量，二者是「基础表示」与「任务化表示」的关系。\n[向量数据库](course:vector-databases)负责把 N×d 向量变成可低延迟查询的 ANN 索引，是嵌入的下游工程载体；索引的召回率上界由嵌入质量决定。\n[语义检索](course:semantic-search)是嵌入的直接应用，重点在查询侧流程与 top-k 语义；[重排模型](course:rerankers)则用交叉编码器补上双编码器因「查询与文档独立编码」而丢失的细粒度交互。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：亲手验证归一化、温度与难负样本的作用，不依赖任何付费 API 或第三方库。\n**步骤**：\n1. 运行上面的代码，记录 top-2 与 pairwise mean cos。\n2. 删除 `embed` 中的归一化行，重跑，对比 top-2 是否变化。\n3. 把 `DIM` 从 64 改成 8 和 256，观察分数区分度与哈希冲突。\n4. 手动把「密码重置流程」改成与查询字面完全不重合但语义相同的表述，观察哈希嵌入失效。\n**预期观察**：去掉归一化后长文档排名上升；维度过小使无关文档余弦虚高；改写后字面哈希嵌入召回失败，而真实语义嵌入应仍命中。\n**思考题**：(1) 为什么 InfoNCE 的分母包含批内其他正样本，这算不算错误负样本？提示：批越大噪声越小，可用掩码或跨设备难负样本缓解。(2) 归一化后余弦有负值吗？提示：取决于编码器输出是否带非负激活，多数模型允许负余弦，故截断到 [0,1] 会破坏排序。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：双编码器和交叉编码器有什么本质区别？\n**考察点**：是否理解「可预计算」与「交互精度」的权衡。**回答要点**：双编码器独立编码，文档可离线索引，打分是内积，适合首轮召回；交叉编码器把 query 与 doc 拼接后过注意力，逐 token 交互，精度高但必须在线对每对候选打分，只能用于重排。\n\n### 问题二：为什么归一化后余弦等于内积，工程上有什么好处？\n**考察点**：数学等价与系统收益。**回答要点**：q̂·d̂ = (q·d)/(||q||·||d||)；好处是打分退化为矩阵乘/GEMM，可用 BLAS、GPU 与 ANN 索引（如内积近似）加速，且分数被限制在 [−1,1] 便于阈值标定。\n\n### 问题三：温度 τ 与难负样本如何影响训练？\n**考察点**：对比学习机制。**回答要点**：τ 缩放 logits 控制分布锐度，过小易过拟合噪声、过大梯度变平；难负样本提供接近决策边界的梯度，但需防假负样本（同义文档被当负例），常用交叉编码器打分筛选或标注去噪。\n\n### 问题四：上线后发现召回变差，但索引和查询代码都没改，可能是什么原因？\n**考察点**：版本与数据契约意识。**回答要点**：嵌入模型版本/池化方式/最大长度变更导致向量空间不对齐；语料更新后未重编码；归一化配置不一致；ANN 参数调整降低召回；需核对索引元数据与离线评估集回归。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Sentence-BERT*，理解如何把 BERT 输出变成可比较的句向量与孪生网络训练；再读 *Dense Passage Retrieval for Open-Domain Question Answering*，重点看双编码器结构、批内负样本与「检索准确率」定义，这是本课公式的直接来源；最后读 *MTEB: Massive Text Embedding Benchmark*，关注检索任务子集、nDCG@10 指标与「没有一个模型在所有任务上最优」的结论，用来指导选型而非盲信单一排行榜。读 MTEB 时把「模型维度、最大长度、是否需归一化」记成表格，与自己的索引元数据对照。"
+        }
+      ],
+      "related_courses": [
+        "embeddings",
+        "vector-databases",
+        "semantic-search",
+        "rerankers"
+      ],
+      "references": [
+        {
+          "title": "Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks",
+          "url": "https://arxiv.org/abs/1908.10084",
+          "kind": "paper",
+          "note": "读孪生网络结构与池化策略，理解句向量为何可直接比较。"
+        },
+        {
+          "title": "Dense Passage Retrieval for Open-Domain Question Answering",
+          "url": "https://arxiv.org/abs/2004.04906",
+          "kind": "paper",
+          "note": "读双编码器与批内负样本的对比训练目标，对应本课 InfoNCE 公式。"
+        },
+        {
+          "title": "MTEB: Massive Text Embedding Benchmark",
+          "url": "https://arxiv.org/abs/2210.07316",
+          "kind": "paper",
+          "note": "读检索任务设置与 nDCG@10 评估口径，用于嵌入模型选型。"
+        }
+      ]
+    },
+    {
+      "id": "vector-databases",
+      "title": "Vector Databases",
+      "title_zh": "向量数据库",
+      "module_id": "rag",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "rag-embeddings"
+      ],
+      "tags": [
+        "ANN",
+        "HNSW",
+        "IVF-PQ",
+        "召回率"
+      ],
+      "summary": "理解近似最近邻索引如何把全库向量比对压缩到毫秒级，掌握 HNSW、IVF-PQ 与元数据过滤的代价模型，并能用召回率—延迟曲线选型。",
+      "learning_objectives": [
+        "说明精确检索与近似检索的复杂度差异",
+        "描述 HNSW 分层图与 IVF-PQ 量化的索引结构与查询流程",
+        "计算给定 nprobe 下的比较次数与召回率",
+        "分析元数据过滤对 ANN 图连通性的影响",
+        "为给定数据规模与 SLA 选择合适的索引参数"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "向量数据库是专门存储和查询高维向量的系统：写入的是 (id, vector, metadata)，查询返回与查询向量最相似的 top-k 个 id。区别于关系数据库的**精确匹配**，它默认执行**近似最近邻（ANN）**搜索——允许极小概率漏掉真正的最近邻，换取数量级的延迟下降。\n一个具体数字：N = 100 万条、d = 768 维，一次精确全库内积需要 7.68 × 10⁸ 次乘加；若单核每秒约 10⁹ 次浮点运算，仅计算就约 0.77 秒，还不含从内存搬运 3.07 GB 向量的带宽开销。ANN 索引的目标是把实际比对的候选压到几千条，把 P99 延迟降到几十毫秒量级（具体值强依赖硬件与参数，需实测核对）。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "朴素方案是「numpy 存矩阵 + 全库矩阵乘」，在小语料上没问题，但有三个不可回避的失败点。第一是**带宽墙**：全库打分必须把整个 N×d 矩阵读一遍，延迟随 N 线性增长；[显存带宽](course:memory-bandwidth)类课程给出的 roofline 直觉在这里同样成立，向量检索通常是内存带宽受限而非算力受限。\n第二是**更新与并发**：文档会新增、删除、修改，还要按部门、时间、权限等元数据过滤；把矩阵整体重写或每次全量扫描无法支撑在线写入。\n第三是**成本**：把 3.07 GB 原始向量常驻内存只是起点，还要考虑副本、持久化与快照。生产系统需要在「召回率、延迟、内存、构建时间」四者之间显式取舍，而不是只有一个「能跑」的实现。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "ANN 的共同思想是**先粗定位、再精排**，用空间划分或图结构把候选集从 N 缩到 C：\n\n```math\n\\begin{aligned} &\\text{暴力: 比较次数}= N,          \\text{内存}= N \\times  d \\times  bytes &IVF:  \\text{比较次数}\\approx  nprobe \\times  N/nlist,   \\text{内存}= N \\times  d \\times  bytes + nlist \\times  d \\times  bytes &PQ:   \\text{内存}\\approx  N \\times  m \\times  bytes_per_code  \\text{（}m \\text{个子空间，每子空间}1 \\text{字节码）} \\end{aligned}\n```\n其中 N 是文档数，d 是维度，`nlist` 是倒排桶数，`nprobe` 是查询时探查的桶数，m 是乘积量化的子空间数。以 N = 10⁶、nlist = 1024、nprobe = 8 为例，比较次数约 8 × 10⁶/1024 ≈ 7813 次，相比 10⁶ 次下降约 128 倍；而 PQ 把每条 768 维 float32（3072 字节）压成 m = 96 个字节码，内存下降约 32 倍（代价是距离变为近似）。\n\n**HNSW** 构造多层小世界图：第 0 层含全部节点，越高层节点越稀疏，查询从顶层入口贪心走向最近邻，再逐层下降并用 `efSearch` 控制候选队列宽度。它的查询复杂度经验上接近 O(log N)，但图与原始向量都要常驻内存，且删除节点需要维护连通性。\n**IVF-PQ** 先用 k-means 把空间分成 nlist 个桶（粗量化），再用乘积量化把桶内残差编码成短码；查询只在 nprobe 个最近桶内做查表式近似距离计算。\n**召回率**定义为 recall@k = |ANN_top_k ∩ exact_top_k| / k，是索引的**上界约束**：ANN 再好也不可能超过[检索嵌入](course:rag-embeddings)本身的语义质量。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "索引构建与在线查询是两条独立路径：\n\n```diagram\n写入: 文档 ──▶ 切分/编码 ──▶ 向量 + 元数据 ──▶ 索引构建器\n                                      │              │\n                                      │              ├─▶ HNSW 图 / IVF 质心 + PQ 码本\n                                      ▼              ▼\n                              元数据列存/倒排      持久化段(segment)\n查询: 查询向量 ──▶ 粗定位(nprobe / 图入口) ──▶ 候选集 C\n                                      │\n                   元数据过滤 ◀────────┤ (预过滤 或 后过滤)\n                                      ▼\n                         近似距离/精确重算 ──▶ top-k + 分数\n```\n组件职责：编码器产出向量，索引构建器维护图/质心/码本，元数据列存支撑过滤，段文件负责持久化与合并。时序上，构建是离线或后台增量过程，查询路径必须无锁或只读段，否则写入会阻塞 P99。\n**过滤是常见陷阱**：预过滤（先按元数据筛 id，再在子集上搜）在过滤比例高时会破坏 HNSW 图的连通性，导致贪心搜索提前困在局部；后过滤（先取 top-k' 再筛）则可能取不到 k 条，需要放大 k' 并实测召回。这是[检索流水线](course:retrieval-pipeline)必须显式处理的降级点。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "下面用纯标准库实现一个**可复现的 IVF 倒排索引**：用固定随机种子生成合成向量，做确定性 k-means 粗量化，然后对比暴力检索与 `nprobe` 取不同值时的召回率与比较次数。运行无需任何第三方库。\n\n```python\nimport random, math\n\nrandom.seed(7)\nD, N, NQ, K = 8, 2000, 20, 5\ndef rnd_vec():\n    v = [random.gauss(0, 1) for _ in range(D)]\n    n = math.sqrt(sum(x*x for x in v))\n    return [x/n for x in v]\ndef dot(a, b): return sum(x*y for x, y in zip(a, b))\n\ndocs = [rnd_vec() for _ in range(N)]\nqueries = [rnd_vec() for _ in range(NQ)]\n\ndef exact_topk(q, k=K):\n    return sorted(range(N), key=lambda i: -dot(q, docs[i]))[:k]\n\ndef build_ivf(nlist=32, rounds=6):\n    \"\"\"确定性 k-means：质心用前 nlist 条向量初始化，轮内完全确定。\"\"\"\n    cent = [d[:] for d in docs[:nlist]]\n    for _ in range(rounds):\n        groups = [[] for _ in cent]\n        for d in docs:\n            j = max(range(nlist), key=lambda t: dot(d, cent[t]))\n            groups[j].append(d)\n        for j, g in enumerate(groups):\n            if g:\n                cent[j] = [sum(v[t] for v in g)/len(g) for t in range(D)]\n    lists = [[] for _ in cent]\n    for i, d in enumerate(docs):\n        j = max(range(len(cent)), key=lambda t: dot(d, cent[t]))\n        lists[j].append(i)\n    return cent, lists\n\ncent, lists = build_ivf()\ndef ivf_search(q, nprobe):\n    order = sorted(range(len(cent)), key=lambda j: -dot(q, cent[j]))[:nprobe]\n    cand = [i for j in order for i in lists[j]]\n    cand.sort(key=lambda i: -dot(q, docs[i]))\n    return cand[:K], len(cand)\n\ndef recall(pred, truth): return len(set(pred) & set(truth)) / K\n\nfor nprobe in (1, 4, 16):\n    r_sum = c_sum = 0\n    for q in queries:\n        p, c = ivf_search(q, nprobe)\n        r_sum += recall(p, exact_topk(q)); c_sum += c\n    print(f\"nprobe={nprobe:2d} recall@5={r_sum/NQ:.3f} avg_compare={c_sum/NQ:.0f}\")\nprint(\"exact_compare =\", N)\nassert r_sum / NQ > 0.9   # nprobe=16 时召回应接近暴力基线\nprint(\"OK\")\n```\n预期结果：程序打印三行召回率与平均比较次数。`nprobe=1` 时比较次数约 N/32 ≈ 60 次、召回率明显偏低；随着 nprobe 增到 4 和 16，比较次数近似线性上升（约 250、1000 次量级），recall@5 单调上升到接近 1.0；最后一行 `exact_compare = 2000` 作为基线，断言通过并打印 `OK`。这条「比较次数换召回率」的曲线就是选 `nprobe` / `efSearch` 的依据。注意本例维度仅 8 且向量各向同性，真实嵌入分布下的曲线会更平缓。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**百万级文档问答**：语料 10⁶ 条、d = 768、内存预算 8 GB。原始向量 3.07 GB，可选 HNSW（图开销约额外 10–30% 内存）追求低延迟，或 IVF-PQ（m = 96 字节码）把向量压到约 96 MB，把内存让给缓存与副本。配置 `efSearch` 或 `nprobe` 时必须用自有标注集扫参数，画出 recall@10—P99 曲线再定 SLA。\n**多租户权限过滤**：按 tenant_id 预过滤。若单租户数据占比 < 5%，预过滤会让 HNSW 图几乎不连通，应改为「每租户小索引 + 路由」或后过滤并放大候选倍数。\n**高频增量写入**：日志、工单类场景写入频繁，应按时间分段（segment），小段用暴力检索、大段后台合并成 HNSW/IVF，避免每次写入重建全库索引。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 索引 | 优势 | 代价与边界 |\n|---|---|---|\n| Flat（暴力） | 100% 召回，实现最简单 | O(N·d)，仅适合万级以下或作为评估基线 |\n| HNSW | 低延迟、高召回，增量插入友好 | 内存占用高，删除与过滤削弱连通性，构建慢 |\n| IVF-PQ | 内存可压缩 10–30 倍 | 量化损失召回，需训练码本，调参敏感 |\n| 磁盘型索引 | 成本低、可超内存容量 | 随机 IO 放大，P99 抖动大 |\n\n常见误用：把 ANN 召回率当成端到端答案正确率；只看平均延迟不看 P99；过滤条件写进后处理导致返回条数不足；换嵌入模型后沿用旧索引；用合成随机向量调参后直接上真实语料（分布不同，曲线不迁移）。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[检索嵌入](course:rag-embeddings)决定向量空间的语义质量，是召回率的上界；向量数据库只负责在这个空间里更快、更省地找近邻，二者是「表示」与「索引」的分工。\n[语义检索](course:semantic-search)描述从查询编码到 top-k 结果的在线流程，向量数据库是其中「近邻搜索」这一环；[混合检索](course:hybrid-search)则把 ANN 结果与倒排检索结果做秩融合，弥补纯向量对精确词项的迟钝。\n[检索流水线](course:retrieval-pipeline)把索引、过滤、超时与降级编排成可运维系统，本课的参数最终要在流水线里被监控。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：亲手画出 recall—比较次数曲线，并观察过滤对召回的破坏。\n**步骤**：\n1. 运行上面的脚本，记录 nprobe = 1/4/16 三行的数值。\n2. 把 `nlist` 改为 8 和 128，重跑，观察同一 nprobe 下比较次数与召回的变化。\n3. 增加「只允许偶数 id」的预过滤条件，在候选集上直接过滤，比较过滤前后能否取满 5 条。\n4. 把 $D$ 改成 64，观察高维下质心区分度与召回曲线的变化。\n**预期观察**：nlist 增大使单桶更小，同等 nprobe 下比较更少但更易漏掉真近邻；严格过滤时后过滤常取不满 k 条；维度升高后随机向量的距离趋于集中，粗量化效果变差。\n**思考题**：(1) 为什么增大 `efSearch` 能提高 HNSW 召回却几乎不影响索引本身？提示：它只作用于查询期候选队列宽度。(2) 若把向量归一化改为不归一化，PQ 码本训练会怎样？提示：范数差异被纳入量化目标，短向量与长向量混在同一桶里，距离失真加剧。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：为什么 ANN 检索通常是内存带宽受限而非算力受限？\n**考察点**：能否建立资源账本。**回答要点**：每个候选只需 O(d) 乘加却要读 O(d·bytes) 数据，算术强度低；随机访问破坏缓存局部性；因此 PQ 压缩与向量布局往往比 SIMD 优化收益更大。\n\n### 问题二：HNSW 的 efSearch 与 IVF 的 nprobe 分别调什么？\n**考察点**：参数语义与成本模型。**回答要点**：efSearch 控制图搜索时动态候选队列宽度，nprobe 控制探查的粗量化桶数；二者都只影响查询期，增大后召回上升、延迟与比较数近似线性上升，不影响已构建的索引结构。\n\n### 问题三：预过滤为什么会让 HNSW 召回骤降？如何缓解？\n**考察点**：图结构与过滤的耦合。**回答要点**：过滤后可用节点稀疏，贪心行走的长程边被剪掉，搜索困在局部最优；可用按租户分索引、把过滤条件编码进图、后过滤放大候选、或对小子集退化为暴力检索。\n\n### 问题四：升级嵌入模型时，索引要怎么处理？\n**考察点**：版本一致性与迁移。**回答要点**：新旧向量空间不对齐，必须全量重编码并重建索引；常用双写 + 影子索引 + 离线回归评估 + 灰度切流，期间保留旧索引以便回滚；索引元数据要记录模型版本与池化方式。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs*，重点看分层图构造、贪心搜索与 ef 参数实验，理解「图」类索引；再读 *Billion-scale similarity search with GPUs*，关注 IVF 与乘积量化的组合、码本训练与 GPU 实现，理解「压缩」类索引；最后对照 FAISS 官方的 *Guidelines to choose an index*，把论文里的参数映射到实际索引名与内存/速度/精度的取舍表。阅读时始终带着一个数字问题：给定 N、d 与内存预算，我的 `nlist` / $m$ / `efSearch` 该取多少。"
+        }
+      ],
+      "related_courses": [
+        "rag-embeddings",
+        "semantic-search",
+        "hybrid-search",
+        "retrieval-pipeline"
+      ],
+      "references": [
+        {
+          "title": "Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs",
+          "url": "https://arxiv.org/abs/1603.09320",
+          "kind": "paper",
+          "note": "读分层小世界图的构造与贪心搜索算法，以及 ef 参数对召回—延迟的影响。"
+        },
+        {
+          "title": "Billion-scale similarity search with GPUs",
+          "url": "https://arxiv.org/abs/1702.08734",
+          "kind": "paper",
+          "note": "读 IVF 粗量化与乘积量化的组合及十亿级实验，理解内存压缩的代价。"
+        },
+        {
+          "title": "Guidelines to choose an index",
+          "url": "https://github.com/facebookresearch/faiss/wiki/Guidelines-to-choose-an-index",
+          "kind": "engineering",
+          "note": "官方索引选型指南，对照内存、速度、精度与是否需训练的参数表。"
+        }
+      ]
+    },
+    {
+      "id": "chunking",
+      "title": "Chunking",
+      "title_zh": "文档切分",
+      "module_id": "rag",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 30,
+      "prerequisites": [
+        "rag-embeddings"
+      ],
+      "tags": [
+        "切分粒度",
+        "重叠",
+        "父子块",
+        "token 预算"
+      ],
+      "summary": "掌握把长文档切成检索单元的策略与算术：块大小、重叠、边界与元数据如何影响召回率和上下文预算，并能实现可复现的切分器。",
+      "learning_objectives": [
+        "推导上下文窗口对块大小与 top-k 的约束公式",
+        "实现按语义边界递归切分并支持重叠的切分器",
+        "说明父子块与小块检索大块生成的解法",
+        "识别表格、代码、指代跨块的典型失效",
+        "为不同文档类型选择切分参数并验证"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "文档切分（chunking）把长文档拆成若干**检索单元**：索引里存的是块向量，召回的是块，塞进提示词的也是块。它决定了检索系统的最小分辨率——块太大，语义被平均稀释；块太小，上下文不完整，答案所依据的条件落在另一块里。\n一个具体数字：一本 100 万 token 的技术手册，若每块 512 token，约产生 2000 个块；按 768 维 float32 计，块向量约 2000 × 3072 ≈ 6.1 MB。把块大小改成 128 token，块数变成约 7800，向量体积涨到约 24 MB，[向量数据库](course:vector-databases)的索引规模与查询候选也随之变化。切分不是预处理细节，而是同时影响存储、召回与生成的第一步设计决策。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "第一个硬约束是**编码器长度上限**：多数检索嵌入模型接受 256–512 个 token，超长输入会被静默截断。若把整章直接编码，只有开头进入向量，后文内容永远召不回。\n第二个是**表示稀释**：一个包含五个主题的段落级向量是所有主题的折中，与任一具体查询的相似度都不高，在 ANN 排序中被更聚焦的块压下去。\n第三个是**上下文预算**：[上下文窗口](course:context-window)是有限的，检索回来的每个块都要和指令、对话历史、答案预留一起竞争位置。切分过细会让 k 个块装不下完整论证，过粗又挤掉其他证据。\n典型失败模式：表格的表头与数据行被切到两块，召回数据行时丢失列名；函数定义与调用示例分离；「如上所述」「该系统」这类指代在单块内无先行词；分页符与页眉页脚被当成正文，污染向量并造成近重复块。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "切分的核心是一个**预算不等式**：设上下文窗口 W、系统指令与历史 P、答案生成预留 A、检索块数 k、每块大小 s（均以 token 计），则\n\n```math\n\\begin{aligned} &k \\times  s \\le  W - P - A &\\text{块数}\\approx  \\text{语料总}token / (s - overlap) \\end{aligned}\n```\n其中 overlap 是相邻块的重叠 token 数。以 W = 8192、P = 800、A = 1024 为例，可用约 6368 token；若 s = 512，则 k ≤ 12（12 × 512 = 6144）；若 s = 256，则 k ≤ 24，但每块证据更碎。重叠使块数增加：语料 10 万 token、s = 512、overlap = 64 时，块数约 100000/(512−64) ≈ 223 块，比无重叠多约 14% 的存储与编码成本。\n\n**递归切分**按优先级在自然边界上断开：段落 → 句子 → 分句标点 → 字符，尽量不在词中间劈开。**父子块（small-to-big）**解耦检索单元与生成单元：用小块（如 128 token）做精确召回，返回时替换为其所属大块（如 1024 token）交给生成模型，既保住召回精度又补回上下文。**命题级切分**更进一步，把文档改写成自包含的事实陈述，减少指代依赖，但需要额外的抽取模型与校验。\n边界质量比块大小更关键：同样的 512 token，沿章节边界切与按字符硬切，在含表格和代码的技术文档上召回差异可以非常大。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "切分位于编码之前、解析之后，是一条可缓存的离线流水线：\n\n```diagram\n原始文件(PDF/HTML/MD) ──▶ 解析器 ──▶ 结构化元素(标题/段落/表格/代码)\n                                          │\n                                          ▼\n                          边界感知切分器(递归 + overlap)\n                                          │\n                          ┌───────────────┴───────────────┐\n                          ▼                               ▼\n                  chunk_id + 正文                 元数据(doc_id, 章节,\n                          │                      页码, parent_id, 版本)\n                          ▼                               │\n                    嵌入编码 ──▶ 向量索引 ◀────────────────┘\n```\n组件职责：解析器保留结构信息（标题层级、表格边界、代码块），切分器决定断点与重叠，元数据层提供过滤与溯源，编码器与索引只消费成品块。时序上，每个块必须携带稳定的 `chunk_id` 与 `parent_id`；重切分时按内容哈希做增量更新，避免全库重编码。\n溯源字段不可省：生成端要给出引用，评估端要定位「哪一块本该被召回」，都依赖元数据而非块正文。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "下面用纯标准库实现一个**边界感知递归切分器**：优先在段落、句号、分号处断开，超长片段才落到字符级，并把小块打包到接近 `max_chars` 的桶中，同时生成字符级重叠。中文按「1 字 ≈ 1 token 量级」做粗略近似，生产环境应换成真实 tokenizer（见[分词与 Tokenizer](course:tokenization)）。\n\n```python\nSEPS = [\"\\n\\n\", \"\\n\", \"。\", \"；\", \"，\", \" \"]\n\ndef split_leaf(text, limit, seps=SEPS):\n    \"\"\"递归在自然边界上切分，直到每片不超过 limit 个字符；分隔符保留在片尾。\"\"\"\n    if not text:\n        return []\n    if len(text) <= limit:\n        return [text]\n    if not seps:\n        return [text[i:i+limit] for i in range(0, len(text), limit)]\n    sep = seps[0]\n    parts = text.split(sep)\n    pieces = [p + sep for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])\n    out = []\n    for piece in pieces:\n        if len(piece) <= limit:\n            out.append(piece)\n        else:\n            out.extend(split_leaf(piece, limit, seps[1:]))\n    return out\n\ndef chunk(text, max_chars=80, overlap=16):\n    leaves = split_leaf(text, max_chars)\n    blocks, cur = [], \"\"\n    for leaf in leaves:\n        if not cur:\n            cur = leaf\n        elif len(cur) + len(leaf) <= max_chars:\n            cur += leaf\n        else:\n            blocks.append(cur)\n            cur = cur[-overlap:] + leaf   # 尾部重叠，保留跨块上下文\n    if cur:\n        blocks.append(cur)\n    return [{\"chunk_id\": f\"c{i:03d}\", \"text\": b, \"len\": len(b),\n             \"parent_id\": \"doc-01\"} for i, b in enumerate(blocks)]\n\ndoc = (\"第一章 密码重置。用户在登录页点击忘记密码，系统发送邮箱验证码。\"\n       \"验证码有效期为十分钟，超时需重新申请。\"\n       \"第二章 显存估算。KV 缓存与批量大小、序列长度成正比，需按层数与头数累加。\"\n       \"第三章 索引选型。HNSW 内存开销高但延迟低；IVF-PQ 压缩率高但需训练码本。\")\ncs = chunk(doc)\nfor b in cs:\n    print(b[\"chunk_id\"], b[\"len\"], b[\"text\"][:34])\nprint(\"chunks =\", len(cs), \"total_chars =\", sum(b[\"len\"] for b in cs),\n      \"source_chars =\", len(doc))\nassert len(cs) >= 2 and all(b[\"len\"] <= 96 for b in cs)\nprint(\"OK\")\n```\n\n预期结果：程序打印 3 个块（`c000` 到 `c002`），长度约 60、54、49；`chunks = 3`、$total_chars = 163$、`source_chars = 131`，差值 32 正好是两次 16 字符重叠复制量，末尾打印 `OK`。观察 `c001` 开头与 `c000` 结尾存在重复片段，这就是 overlap 防止「验证码有效期为十分钟」这类句子被拦腰截断的机制；把 $\\mathrm{overlap}$ 设为 0 后 $total_chars$ 会回落到 131。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**技术手册问答**：结构化 Markdown，优先按标题层级与段落切分，块 300–512 token、overlap 50，元数据带章节路径与版本号。表格单独成块并复制表头到每个分片，避免列名丢失。\n**代码仓库检索**：按语法单元（函数/类）而非行数切分，块内保留文件名与签名；行级硬切会把函数签名与实现分离，导致「这个函数做什么」的查询只召回到注释。\n**长合同与法规**：条款是天然检索单元，适合父子块——用条款级小块召回，返回所属章节的全文给生成端；同时保留条号作为可引用的稳定标识，便于审计与[检索评估](course:retrieval-evaluation)标注。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 策略 | 优势 | 代价与边界 |\n|---|---|---|\n| 固定长度硬切 | 实现简单、块数可预测 | 破坏语义边界，表格/代码/指代易失效 |\n| 递归边界切分 | 贴合自然段落，通用性好 | 块长方差大，需处理超长无标点片段 |\n| 小块检索 + 大块生成 | 召回精度与上下文兼得 | 需维护 parent_id 映射，返回 token 变多 |\n| 命题/摘要级切分 | 自包含、抗指代 | 需额外抽取模型，可能引入事实偏差 |\n| 重叠 | 缓解跨块截断 | 索引膨胀、近重复结果增多，需去重 |\n\n常见误用：把 overlap 当成越大越好（超过 30% 后收益迅速递减）；按页而非按语义切 PDF；忽略页眉页脚与目录；只调块大小而不看召回标注集；重切分后不清理旧 `chunk_id` 造成索引中出现同一内容的多个版本。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[检索嵌入](course:rag-embeddings)的最大输入长度直接设定了块大小的上限，切分是让编码器「看得完整」的前置条件。\n[上下文窗口](course:context-window)给出 k × s 的预算约束，把切分参数与生成端容量连成同一个不等式；[RAG 架构](course:rag-architecture)则决定召回的块如何被组织进提示词。\n[检索流水线](course:retrieval-pipeline)把切分器、元数据过滤、去重与降级编排起来，是切分质量最终被验证的地方。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：量化块大小与重叠对召回单元数量、边界完整性的影响。\n**步骤**：\n1. 运行上面的脚本，记录 `chunks`、$total_chars$ 与 `source_chars` 的差值。\n2. 把 $\\mathrm{overlap}$ 设为 0 与 40，比较总字符膨胀比例。\n3. 把 `max_chars` 从 80 改成 40，观察「验证码有效期为十分钟」是否被切到两块。\n4. 在文档中插入一个 Markdown 表格，检查表头与数据行是否分离，并尝试给每个分片复制表头。\n**预期观察**：overlap 增大使总字符线性上升但边界更完整；max_chars 变小会让关键句跨块；表格是最容易出现「召回到了却读不懂」的结构。\n**思考题**：(1) 为什么父子块能同时改善召回与生成，却不增加索引里的向量数？提示：索引仍存小块，大块只在返回时按 parent_id 查表拼装。(2) 若语料更新只改了一个段落，如何避免全量重编码？提示：对块正文做内容哈希，按 chunk_id 做增量 upsert 与删除。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：块太大和太小分别导致什么问题？\n**考察点**：分辨率权衡。**回答要点**：太大则向量语义被稀释、易被截断、占用上下文预算；太小则证据不完整、指代丢失、需要更大的 k 且生成端拼接困难。应结合标注集扫块大小与 k。\n\n### 问题二：给出 W、P、A、s，如何确定最多能召回几块？\n**考察点**：预算建模。**回答要点**：由 k × s ≤ W − P − A 得 k ≤ ⌊(W−P−A)/s⌋；还要为引用格式、分隔符与对话历史留余量，实践中常再乘 0.8 的安全系数。\n\n### 问题三：如何处理跨块表格与代码块？\n**考察点**：结构化解析意识。**回答要点**：解析阶段保留结构标记，表格按行分片但复制表头，代码按语法单元切分并附带签名与路径；必要时整表作为独立块，或用父子块在返回时补回完整结构。\n\n### 问题四：重切分后线上出现重复答案片段，原因是什么？\n**考察点**：索引生命周期。**回答要点**：新旧 chunk_id 未清理导致同内容双份；overlap 产生的近重复块未去重；父子块展开时重复拼接。需要内容哈希去重、版本化索引与返回阶段的 chunk_id 去重。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Dense X Retrieval: What Retrieval Granularity Should We Use?*，重点看它如何把「检索单元」从段落改成命题级细粒度单元并给出检索质量对比，这是切分粒度最有针对性的实证；再读 *RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval*，理解递归聚类与摘要如何构造层次化索引，为父子块提供另一种思路；最后用 *Retrieval-Augmented Generation for Large Language Models: A Survey* 的 Naive/Advanced/Modular RAG 分类定位切分在整个系统中的位置。阅读时把每篇的检索单元大小、是否保留原文、是否需要额外模型记成一张对照表。"
+        }
+      ],
+      "related_courses": [
+        "rag-embeddings",
+        "retrieval-pipeline",
+        "rag-architecture",
+        "context-window"
+      ],
+      "references": [
+        {
+          "title": "Dense X Retrieval: What Retrieval Granularity Should We Use?",
+          "url": "https://arxiv.org/abs/2312.06648",
+          "kind": "paper",
+          "note": "读检索粒度从段落到命题的对比实验，直接对应块大小与语义单元的取舍。"
+        },
+        {
+          "title": "RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval",
+          "url": "https://arxiv.org/abs/2401.18059",
+          "kind": "paper",
+          "note": "读递归聚类与摘要树的构造，理解层次化检索单元。"
+        },
+        {
+          "title": "Retrieval-Augmented Generation for Large Language Models: A Survey",
+          "url": "https://arxiv.org/abs/2312.10997",
+          "kind": "paper",
+          "note": "读 RAG 范式分类与索引优化章节，定位切分在流水线中的位置。"
+        }
+      ]
+    },
+    {
+      "id": "semantic-search",
+      "title": "Semantic Search",
+      "title_zh": "语义检索",
+      "module_id": "rag",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 30,
+      "prerequisites": [
+        "rag-embeddings",
+        "vector-databases"
+      ],
+      "tags": [
+        "近邻搜索",
+        "top-k",
+        "MMR",
+        "相似度校准"
+      ],
+      "summary": "掌握从查询编码到 top-k 结果的语义检索在线流程，理解相似度度量、候选规模与多样性重排的作用边界，并能复现完整打分路径。",
+      "learning_objectives": [
+        "描述语义检索的在线数据流与每一步的输入输出",
+        "说明归一化、内积与余弦在打分路径上的等价性",
+        "实现 top-k 检索与 MMR 多样性重排并解释其差异",
+        "分析候选集大小与最终召回的约束关系",
+        "识别相似度分数不可跨查询比较带来的阈值问题"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "语义检索是「把查询和文档各自编码成向量，返回与查询最相近的 k 个文档」的在线流程。它不依赖查询词与文档词的字面重合，而依赖[检索嵌入](course:rag-embeddings)学到的语义空间；[向量数据库](course:vector-databases)提供其中的近邻搜索能力。\n一个具体数字：从 100 万条块中取 top-10，意味着最终只有 10/1000000 = 0.001% 的内容进入生成端。整个系统的答案质量被这 10 条**硬上界**锁死：后续[重排模型](course:rerankers)与生成模型都无法凭空补回未召回的证据。因此语义检索的核心指标不是「分数多高」，而是「正确文档是否进入候选集」。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "词法检索的失效来自**词汇鸿沟**：用户问「忘记登录凭据怎么办」，文档写「密码重置流程」，几乎无词项重叠；反过来「苹果」在「水果」与「公司」语料中字面相同而语义相反。倒排索引的词频统计无法区分二者。\n第二个动机是**查询侧的表达自由度**：用户可能用一句话、一个错拼词、另一种语言，甚至一段描述性场景提问；语义检索把查询编码成一个点，对表述变化比词项匹配更稳健。\n第三个是**可组合性**：向量打分可与元数据过滤、业务权重、时间衰减组合成可微或可调的排序信号，而 BM25 公式是固定的。\n失败模式同样典型：把余弦分数当全局置信度（0.78 在另一个查询上可能只是噪声）；候选集过小导致重排无用；高维空间的 hubness 现象让少数「中心」文档出现在大量查询的近邻里；嵌入模型对否定与数值比较不敏感，使「不支持退款」与「支持退款」几乎同分。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "在线打分的完整链条是：编码 → 归一化 → 近邻搜索 → 取 top-k → （可选）多样性重排。\n\n```math\n\\begin{aligned} &\\hat{q} = f_q(query) / \\|f_q(query)\\| &s_i = \\hat{q} \\cdot  \\hat{d}_i ,  i = 1..N &top-k(q) = argsort_desc(s)[:k] &MMR = argmax_{i\\in C} [ \\lambda \\cdot sim(q, i) - (1-\\lambda )\\cdot max_{j\\in S} sim(i, j) ] \\end{aligned}\n```\n其中 N 是索引规模，C 是候选池，S 是已选集合，λ ∈ [0,1] 控制「相关性 vs 新颖性」：λ = 1 退化为纯相似度排序，λ = 0 只追求与已选结果差异最大。$\\operatorname{sim}$ 通常复用余弦，因此 MMR 的复杂度是 O(k·|C|·d)。\n还要区分两个量：**ANN 召回率**衡量近邻搜索相对暴力 top-k 的保真度，**检索召回率**衡量候选集中是否含标注相关文档，前者是后者的下界之一。若 ANN 参数把 100 万压到 8000 候选再取 top-10，任何未进入这 8000 的文档都不可挽回。\n分数校准方面，余弦值依赖查询长度、嵌入模型与语料分布，**不可跨查询设统一阈值**；工程上常用相对量（top-1 与 top-2 的差、分数分位数）或专门的判定模型，而不是硬编码 0.75。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "语义检索位于离线索引与在线生成之间：\n\n```diagram\n离线: 切分后的块 ──▶ 文档编码器 ──▶ 归一化 ──▶ 向量索引 (N×d)\n在线: 查询文本\n        │\n        ├─▶ 查询编码器 ──▶ q̂\n        ├─▶ 元数据条件 ──▶ 过滤器(pre / post)\n        ▼\n   ANN 近邻搜索 ──▶ 候选集 C (约数千)\n        │\n        ├─▶ 精确重算余弦 / 业务加权\n        ├─▶ MMR 或去重\n        ▼\n   top-k (含 chunk_id 与分数) ──▶ 交给生成端\n```\n组件职责：查询编码器只跑一次；过滤器缩小或后筛候选；ANN 负责粗定位；精确重算弥补量化误差；MMR/去重压制近重复。时序上，过滤必须在「候选生成」与「最终截断」之间明确位置，否则返回条数可能不足 k。\n输出契约要包含 `chunk_id`、分数、来源文档与元数据，便于[检索评估](course:retrieval-evaluation)做逐条错误分析；只返回文本会让后续归因无法进行。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "语义检索的在线流程可以完整自包含地复现：把查询与文档映射到同一归一化空间，用内积得到全库分数，取 top-k，再用 MMR 抑制冗余。下面用确定性字符 n-gram 哈希嵌入作示意（**不是**语义模型，仅复现打分与重排路径），无第三方依赖。\n\n```python\nimport math, zlib\nfrom collections import Counter\n\nDIM = 64\n\ndef embed(text, dim=DIM):\n    \"\"\"确定性字符 3-gram 哈希投影 + L2 归一化（zlib.crc32 跨进程稳定）。\"\"\"\n    v = [0.0] * dim\n    s = text.lower().replace(\" \", \"\")\n    grams = [s[i:i+3] for i in range(max(1, len(s) - 2))]\n    for g, cnt in Counter(grams).items():\n        v[zlib.crc32(g.encode(\"utf8\")) % dim] += cnt\n    n = math.sqrt(sum(x * x for x in v)) or 1.0\n    return [x / n for x in v]\n\ndef dot(a, b): return sum(x * y for x, y in zip(a, b))\n\ndocs = [\n    \"密码重置：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"账号凭据找回：无法登录时重新设置口令的操作步骤\",\n    \"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比\",\n    \"HNSW 索引的内存开销与查询延迟权衡\",\n    \"密码重置后仍无法登录：检查验证码是否过期\",\n]\nD = [embed(d) for d in docs]\nq = embed(\"忘记登录凭据怎么办\")\n\nscores = [dot(q, d) for d in D]\nranked = sorted(range(len(docs)), key=lambda i: -scores[i])\nprint(\"cosine ranking:\")\nfor r, i in enumerate(ranked[:3], 1):\n    print(f\"  {r}. {scores[i]:.3f}  {docs[i][:24]}\")\n\n# MMR 多样性重排：lambda 权衡查询相关性与已选结果的冗余\ndef mmr(cands, selected, lam=0.6):\n    def score(i):\n        rel = dot(q, D[i])\n        red = max((dot(D[i], D[j]) for j in selected), default=0.0)\n        return lam * rel - (1 - lam) * red\n    return max(cands, key=score)\n\nchosen, pool = [], list(range(len(docs)))\nwhile pool and len(chosen) < 3:\n    i = mmr(pool, chosen)\n    chosen.append(i); pool.remove(i)\nprint(\"mmr order:\", chosen)\nassert ranked[0] in (0, 1, 4)\nprint(\"OK\")\n```\n\n预期结果：`cosine ranking` 打印前三名余弦（约 0.311、0.222、0.194），与查询「忘记登录凭据怎么办」字面重合度低但语义相关的「账号凭据找回」排第 1；`mmr order: [1, 2, 4]` 显示多样性重排把话题不同的第 3 条提前，最后打印 `OK`。关键点在于：MMR 改变的是**展示顺序**，不改善召回集合本身；若正确文档从未进入候选，任何重排都救不回来。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**客服知识库问答**：查询短、口语化，语义检索优势最大。配置 top-k = 8–12，先取 200–500 候选再精确重算余弦；对「订单号、错误码」类精确串必须并联[关键词检索](course:keyword-search)，否则语义模型常把不同编号视为等价。\n**相似案例推荐**：目标是「找相近的历史工单」，此时不需要生成，可把 λ 调到 0.4–0.6 用 MMR 增加覆盖面，并以去重后的类别覆盖率作为业务指标，而非单纯余弦。\n**跨语言检索**：中文查询命中英文文档，需多语嵌入模型，并做语言分层的召回评估；若中文查询总是召回中文文档，说明跨语对齐不足，应检查训练语料的语言配比而非调大 k。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方面 | 优势 | 代价与边界 |\n|---|---|---|\n| 语义泛化 | 缓解同义、改写与跨语言问题 | 对精确编号、否定、数值比较弱 |\n| 在线成本 | 查询只编码一次，ANN 毫秒级 | 需常驻向量索引，内存与带宽开销大 |\n| 排序信号 | 可与权重、过滤、MMR 组合 | 余弦分数不可跨查询/跨模型比较 |\n| 可解释性 | 可返回相似度与近邻 | 维度无直观语义，难解释「为何相关」 |\n| 多样性 | MMR 能压制近重复 | 只改变顺序，不扩大召回上界 |\n\n常见误用：用固定余弦阈值过滤结果；把 top-k 从 10 提到 100 当作修复召回（只会挤爆上下文）；只看 top-1 正确率不看 recall@k；在换嵌入模型后沿用旧分数阈值。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[检索嵌入](course:rag-embeddings)提供向量空间，本课使用它完成在线排序；前者是「学什么空间」，后者是「怎么在这个空间里查」。\n[向量数据库](course:vector-databases)把全库内积换成 ANN 候选集，是语义检索可扩展的前提，也引入额外召回损失。\n[混合检索](course:hybrid-search)针对本课对精确词项的短板，用词法通道补召回；[重排模型](course:rerankers)则用交叉编码器在候选集内做精排；[检索评估](course:retrieval-evaluation)给出 recall@k 与 nDCG 来判断这些改动是否真的有效。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：验证候选集大小、MMR 与分数阈值的行为。\n**步骤**：\n1. 运行上面的脚本，记录 cosine 前三名与 `mmr order`。\n2. 把 λ 改成 1.0 和 0.0，观察 MMR 顺序如何退化。\n3. 在 docs 中加入一条与第 2 条几乎重复但略改写的文档，观察 top-3 是否被近重复占据。\n4. 打印全部 5 条余弦，尝试设 0.25 的硬阈值，检查不同查询下被过滤掉的数量。\n**预期观察**：λ = 1 时顺序与纯余弦一致；加入近重复后 top-3 冗余明显，MMR 能部分缓解；同一阈值在不同查询上保留条数差异很大。\n**思考题**：(1) 为什么增大 ANN 候选数能提高最终 recall@k 却有上限？提示：上界由嵌入语义质量与切分粒度决定。(2) MMR 会不会降低 nDCG@5？提示：当相关文档彼此相似时，过度追求多样性会把相关结果挤下去，需在标注集上调 λ。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：语义检索的完整在线链路是什么，哪一步决定召回上界？\n**考察点**：端到端系统观。**回答要点**：编码 → 归一化 → ANN 候选 → 过滤/重算 → top-k；上界由嵌入质量与切分粒度决定，ANN 参数与 top-k 只影响能否逼近这个上界。\n\n### 问题二：为什么不直接用余弦阈值判断「是否相关」？\n**考察点**：分数校准。**回答要点**：余弦分布随查询、模型与语料变化，无全局可比性；可用分位数、top-1/top-2 差距、或训练一个判定/重排模型，且在自有标注集上标定。\n\n### 问题三：MMR 解决什么问题，什么时候不该用？\n**考察点**：多样性权衡。**回答要点**：抑制近重复、提升覆盖面；当答案需要多条高度相似的证据共同支撑，或相关文档本身相似时，强多样性会伤害 nDCG，应调小 1−λ 或改用去重。\n\n### 问题四：线上「换了个说法」的查询召回变差，如何定位？\n**考察点**：分层归因。**回答要点**：先看暴力检索 top-k 是否含正确文档（嵌入/切分问题），再看 ANN 候选是否含它（索引参数问题），最后看过滤与重排是否把它剔除（流水线问题），逐层用标注集量化。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Dense Passage Retrieval for Open-Domain Question Answering*，重点看「top-k 检索准确率」这一指标是如何定义的，它比答案准确率更早暴露召回瓶颈；再读 *BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models*，关注跨领域、跨任务设置下密集检索相对词法检索的优势与失效场景，避免只在单一数据集上得出结论；最后读 *MTEB: Massive Text Embedding Benchmark* 的检索子集，学习用 nDCG@10 与多任务平均来选嵌入模型。读完后给自己一张排查表：召回差时依次检查切分、嵌入、ANN 参数、过滤。"
+        }
+      ],
+      "related_courses": [
+        "rag-embeddings",
+        "vector-databases",
+        "hybrid-search",
+        "rerankers",
+        "retrieval-evaluation"
+      ],
+      "references": [
+        {
+          "title": "Dense Passage Retrieval for Open-Domain Question Answering",
+          "url": "https://arxiv.org/abs/2004.04906",
+          "kind": "paper",
+          "note": "读双编码器检索的 top-k 准确率定义与实验，理解召回上界的度量方式。"
+        },
+        {
+          "title": "BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models",
+          "url": "https://arxiv.org/abs/2104.08663",
+          "kind": "paper",
+          "note": "读零样本跨领域评测设置，看密集检索在哪些任务上不如词法方法。"
+        },
+        {
+          "title": "MTEB: Massive Text Embedding Benchmark",
+          "url": "https://arxiv.org/abs/2210.07316",
+          "kind": "paper",
+          "note": "读检索任务子集与 nDCG@10 评估口径，用于模型选型。"
+        }
+      ]
+    },
+    {
+      "id": "keyword-search",
+      "title": "Keyword Search",
+      "title_zh": "关键词检索",
+      "module_id": "rag",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 30,
+      "prerequisites": [],
+      "tags": [
+        "倒排索引",
+        "BM25",
+        "IDF",
+        "词项分析"
+      ],
+      "summary": "掌握倒排索引与 BM25 的完整打分公式，理解词项分析、词频饱和与长度归一化，并能从零实现一个可复现的词法检索器。",
+      "learning_objectives": [
+        "描述倒排索引的构建与查询流程",
+        "推导 BM25 并逐符号解释 IDF、tf 饱和与长度归一化",
+        "实现可运行的 BM25 打分并复现排序结果",
+        "说明字段权重与查询改写对词法排序的影响",
+        "识别词法检索的词汇鸿沟与适用场景"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "关键词检索（词法检索）用**倒排索引**把「词项 → 包含它的文档列表」存起来，查询时只对命中词项的文档打分，代表公式是 BM25。它与[语义检索](course:semantic-search)的根本差别是：不关心「意思像不像」，只关心「词项出现没出现、出现得多不多、这个词项有多稀有」。\n一个具体数字：100 万篇、平均每篇 200 个词项，若每个倒排项（doc_id + 词频）占 8 字节，原始倒排表约 100 万 × 200 × 8 = 1.6 GB；但查询「error code 503」只涉及 3 个词项的倒排链，可能只需扫描几千项，而不必碰 100 万篇文档。这就是倒排索引把 O(N) 变成 O(命中链长) 的核心价值，也是它在精确串检索上至今难以被替代的原因。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "第一类需求是**精确匹配**：订单号、错误码、API 名称、法条编号、型号、人名。这些串在嵌入空间里往往被平滑成相近方向，语义模型会把 `E503` 与 `E502` 视为几乎相同，而业务上二者完全不同。\n第二类是**低成本与可解释**：倒排索引可在 CPU 上运行，不需要 GPU 编码，也不依赖模型版本；每个命中词项贡献多少分可以逐项拆解，便于审计与调权。\n第三类是**冷启动与增量**：新文档只要分词后写进倒排链就能被检索，无需训练或重编码。\n失败模式则是词汇鸿沟：查询「忘记登录凭据怎么办」与文档「密码重置流程」无词项重叠，BM25 直接给 0；同义词、缩写、错拼、跨语言都会漏召回。此外，高频词（「如何」「系统」）会在缺少 IDF 加权或停用词处理时淹没排序，长文档则因词频累积而天然占优，必须靠长度归一化修正。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "BM25 是概率检索框架的实用近似，对查询中每个词项累加贡献：\n\n```math\n\\begin{aligned} &IDF(t) = \\operatorname{ln}( 1 + (N - df(t) + 0.5) / (df(t) + 0.5) ) &BM25(q,d) = \\sum _{t\\in q} IDF(t) \\cdot  tf(t,d)\\cdot (k1+1) / ( tf(t,d) + k1\\cdot (1 - b + b\\cdot |d|/avgdl) ) \\end{aligned}\n```\n其中 N 是文档总数，$\\operatorname{df}(t)$ 是包含词项 t 的文档数（倒排链长度），$\\operatorname{tf}(t,d)$ 是 t 在文档 d 中的词频，$|d|$ 是文档长度，$\\mathrm{avgdl}$ 是平均文档长度。k1 控制**词频饱和**：k1 = 1.2 时，tf 从 1 增到 2 的收益明显，从 20 增到 21 几乎无增益，避免堆词刷分；b 控制**长度归一化**强度，b = 0 完全不惩罚长文档，b = 0.75 时长度项 $1 - b + b\\cdot |d|/\\mathrm{avgdl}$ 会按文档相对长度放大分母。\n数值例子（对应实现）：N = 5，「密码」出现在 2 篇 → IDF ≈ ln(1 + (5−2+0.5)/(2+0.5)) ≈ 0.8755；「显存」只出现在 1 篇 → IDF ≈ 1.3863。词项越稀有，IDF 越大。查询「忘记密码 邮箱验证码」中，文档 0 同时命中多个高 IDF 词项且长度接近 avgdl，得分约 6.82；文档 4 命中较少，约 4.55；文档 2「账号凭据找回」语义相关但零词项重叠，得 0。\n查询侧还有两个常用手段：**字段权重**（标题命中比正文命中权重高，工程上常作为分数乘数）与**查询改写/扩展**（同义词、词干还原、拼写纠错），二者都在词项层面操作，不改变索引结构。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "倒排索引把构建与查询分成两条路径：\n\n```diagram\n构建: 文档 ──▶ 词项分析(小写/分词/去停用词) ──▶ (term, doc_id, tf, 位置)\n                                    │\n                                    ▼\n                          倒排链 term ──▶ [(doc0,tf,pos),(doc3,tf,pos),...]\n                                    │\n                                    ▼ 持久化段 + 文档长度/avgdl 统计\n查询: 查询串 ──▶ 同一套词项分析 ──▶ 词项集合\n                                    │\n                      取各词项倒排链并求交集/并集\n                                    ▼\n                     BM25 累加打分 ──▶ 字段权重/过滤 ──▶ top-k\n```\n组件职责：词项分析器必须在构建与查询时**完全一致**，否则会出现「索引里有、查询匹配不上」的静默漏召回；倒排链按 doc_id 有序存储以支持跳表合并；长度统计与 avgdl 是全局元数据，增量写入后需更新。\n时序上，写入先追加到内存段再后台合并（与 LSM 类似），查询需同时读取多个段并合并分数。位置信息用于短语查询与高亮，是「可解释」的实现基础。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "下面用纯标准库实现**倒排索引 + BM25 打分**，中文用字符 bigram 作词项以避免依赖分词器，完整复现 tf、df、IDF、长度归一化与 top-k 排序。\n\n```python\nimport math\nfrom collections import Counter, defaultdict\n\ndocs = [\n    \"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"账号凭据找回：无法登录时重新设置口令的操作步骤\",\n    \"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比\",\n    \"HNSW 索引的内存开销与查询延迟权衡\",\n    \"密码重置后仍无法登录：检查邮箱验证码是否过期\",\n]\ndef terms(text):\n    \"\"\"中文按字符 bigram 作词项，避免依赖分词器；英文/数字同样适用。\"\"\"\n    s = \"\".join(ch for ch in text.lower() if not ch.isspace())\n    return [s[i:i+2] for i in range(len(s) - 1)]\n\nN = len(docs)\npostings = defaultdict(dict)      # term -> {doc_id: tf}\nlengths = []\nfor i, d in enumerate(docs):\n    tf = Counter(terms(d))\n    lengths.append(sum(tf.values()))\n    for t, f in tf.items():\n        postings[t][i] = f\navgdl = sum(lengths) / N\nK1, B = 1.2, 0.75\n\ndef idf(t):\n    df = len(postings.get(t, {}))\n    return math.log(1 + (N - df + 0.5) / (df + 0.5))\n\ndef bm25(query, doc_id):\n    s, dl = 0.0, lengths[doc_id]\n    for t in set(terms(query)):\n        tf = postings.get(t, {}).get(doc_id, 0)\n        if tf == 0:\n            continue\n        num = tf * (K1 + 1)\n        den = tf + K1 * (1 - B + B * dl / avgdl)\n        s += idf(t) * num / den\n    return s\n\nq = \"忘记密码 邮箱验证码\"\nscores = [bm25(q, i) for i in range(N)]\norder = sorted(range(N), key=lambda i: -scores[i])\nprint(\"N =\", N, \"avgdl =\", round(avgdl, 2))\nfor r, i in enumerate(order, 1):\n    print(f\"  {r}. bm25={scores[i]:.4f}  {docs[i][:26]}\")\nprint(\"idf(密码) =\", round(idf(\"密码\"), 4), \"idf(显存) =\", round(idf(\"显存\"), 4))\nassert order[0] in (0, 4)\nprint(\"OK\")\n```\n\n预期结果：$N = 5$、$\\mathrm{avgdl} = 23.2$；查询「忘记密码 邮箱验证码」的第 1 名为「密码重置流程」（约 6.8170），第 2 名为「密码重置后仍无法登录」（约 4.5540），其余三条因无词项重叠得 0；`idf(密码) = 0.8755` 小于 `idf(显存) = 1.3863`，因为「密码」出现在 2 个文档中而「显存」只出现在 1 个，越稀有的词项权重越高；最后打印 `OK`。请特别注意第 3 条「账号凭据找回」：它与查询语义高度相关却得 0 分，这正是[混合检索](course:hybrid-search)要补的漏洞。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**日志与错误码检索**：查询几乎全是精确串（服务名、状态码、trace id）。配置上关闭词干还原，对编号类字段设高权重，b 可略调高以压制超长日志行；这是语义检索最不擅长的场景。\n**电商与商品搜索**：标题、品牌、类目是结构化字段，可用字段加权与过滤（价格区间、库存）配合 BM25；同义词扩展靠人工词表维护，比换嵌入模型更可控、更可审计。\n**作为混合检索的一路**：在[混合检索](course:hybrid-search)里，词法通道负责「精确串与新词」，向量通道负责「同义与改写」。实践中常取各自 top-50 到 top-100 后做秩融合，而不是试图把 BM25 分数与余弦直接相加。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方面 | 优势 | 代价与边界 |\n|---|---|---|\n| 精确匹配 | 编号、专名、错误码几乎零漏召 | 词汇鸿沟，同义/改写/跨语言失效 |\n| 成本 | CPU 即可，无模型版本问题 | 倒排链与位置信息占内存/磁盘 |\n| 可解释 | 可按词项拆解分数贡献 | 分数无上界，不可与余弦直接比较 |\n| 增量 | 新文档写入即可检索 | 分析器变更需重建索引 |\n| 高频词 | IDF 自动降权 | 领域停用词表仍需人工维护 |\n\n常见误用：把 BM25 分数与余弦分数线性相加（量纲完全不同）；构建与查询使用不同分析器；忽略 avgdl 更新导致长度归一化漂移；把 b 设为 0 使长文档霸榜；用「提高 k1」来修复漏召回（它只改词频饱和，不改词项覆盖）。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[分词与 Tokenizer](course:tokenization)决定「什么算一个词项」，是词法检索的上游：分析器不一致会直接造成静默漏召回，中文场景尤其要关注字符级、词级与子词级的选择。\n[混合检索](course:hybrid-search)用秩融合把本课的精确匹配能力与[语义检索](course:semantic-search)的泛化能力互补；[检索流水线](course:retrieval-pipeline)负责把这一路召回纳入统一的超时、去重与降级框架。\n[检索评估](course:retrieval-evaluation)提供 recall@k 与 nDCG 来判断词法通道的权重与候选数是否合理，避免靠直觉调 k1、b。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：亲手观察 IDF、tf 饱和与长度归一化的作用，并复现词汇鸿沟。\n**步骤**：\n1. 运行上面的脚本，记录 5 条分数与两个 IDF 值。\n2. 把 `K1` 改为 0 和 5，观察同一词项重复出现时分数变化幅度。\n3. 把 $B$ 改为 0，给某条文档追加大量无关文本，观察它是否因为长度而霸榜。\n4. 把查询改成「忘记登录凭据怎么办」，观察全部文档得分是否归零。\n**预期观察**：K1 越大词频越不易饱和；B = 0 时长文档仅凭更多词项即可上浮；语义等价但字面不重合的查询让 BM25 全线归零。\n**思考题**：(1) 为什么 IDF 公式里加 0.5 平滑？提示：避免 df = N 时权重为 0 或负值，保证稀有词项有正贡献。(2) 把 BM25 分数归一化到 [0,1] 再与余弦相加是否就合理了？提示：分数分布仍随查询变化，跨查询不可比，秩融合通常更稳健。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：逐项解释 BM25 公式里 k1 与 b 的作用。\n**考察点**：公式直觉与调参能力。**回答要点**：k1 控制词频饱和，越大越奖励重复；b 控制长度归一化强度，b = 0 不惩罚长文档；二者都只影响打分，不影响倒排链结构。\n\n### 问题二：倒排索引为什么能做到亚线性查询？\n**考察点**：数据结构。**回答要点**：查询只访问命中词项的倒排链，成本与链长相关而非文档总数；配合跳表、有序 doc_id 合并与段合并，可进一步压缩扫描量。\n\n### 问题三：线上「明明有这个词却搜不到」，可能有哪些原因？\n**考察点**：分析器一致性。**回答要点**：索引与查询分析器不同（大小写、分词、词干、停用词）；字段映射错误；词项被当作 keyword 精确匹配而查询做了分词；段未刷新；过滤条件把结果排除。\n\n### 问题四：什么时候应该放弃纯 BM25？\n**考察点**：边界判断。**回答要点**：查询以自然语言描述、同义改写、跨语言、无精确词项为主时；判定方法是看标注集上「相关文档与查询无词项重叠」的比例，比例高就应引入向量通道做混合检索。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Lucene 的 *BM25Similarity (Lucene 9.12.0 core API)* 官方文档，把公式里的 k1、b 与实现中的参数、长度归一化编码方式对上，这是对公式最可靠的核对；再读 Elasticsearch 的 *Similarity settings* 文档，理解按字段配置相似度、自定义参数与 discount_overlaps 等工程开关；最后读 *BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models*，看词法基线在跨领域评测中的表现，理解它为何仍是必须保留的一路召回。阅读时把「词项分析、字段权重、参数」三项与自己的索引配置逐条对照。"
+        }
+      ],
+      "related_courses": [
+        "hybrid-search",
+        "semantic-search",
+        "retrieval-pipeline",
+        "retrieval-evaluation",
+        "tokenization"
+      ],
+      "references": [
+        {
+          "title": "BM25Similarity (Lucene 9.12.0 core API)",
+          "url": "https://lucene.apache.org/core/9_12_0/core/org/apache/lucene/search/similarities/BM25Similarity.html",
+          "kind": "docs",
+          "note": "核对 BM25 公式、k1 与 b 的默认取值以及长度归一化的实现细节。"
+        },
+        {
+          "title": "Similarity settings | Elasticsearch Reference",
+          "url": "https://www.elastic.co/guide/en/elasticsearch/reference/current/index-modules-similarity.html",
+          "kind": "docs",
+          "note": "读按字段配置相似度与自定义 BM25 参数的工程开关。"
+        },
+        {
+          "title": "BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models",
+          "url": "https://arxiv.org/abs/2104.08663",
+          "kind": "paper",
+          "note": "读 BM25 基线在零样本跨领域评测中的结果，理解词法通道的合理定位。"
+        }
+      ]
+    },
+    {
+      "id": "hybrid-search",
+      "title": "Hybrid Search",
+      "title_zh": "混合检索",
+      "module_id": "rag",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "semantic-search",
+        "keyword-search"
+      ],
+      "tags": [
+        "RRF",
+        "秩融合",
+        "BM25",
+        "双路召回",
+        "nDCG"
+      ],
+      "summary": "深入掌握混合检索的融合数学：推导 RRF 与归一化加权两种融合方式，实现双路召回与参数消融，能够用标注集定位并修复融合层的失效。",
+      "learning_objectives": [
+        "推导 RRF 公式并解释 k 与通道权重的几何含义",
+        "说明为何分数融合需要归一化以及它为何仍不稳健",
+        "实现双路召回、RRF 融合与加权和融合的完整可运行代码",
+        "设计 k 与权重的消融实验并用 nDCG@3 解读分层结果",
+        "识别融合层的典型失败模式并给出降级与诊断方案"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "混合检索把**词法通道**（BM25 / 倒排索引）与**语义通道**（嵌入 / ANN）的候选结果合并成一个排序，目标是同时获得精确串匹配能力与同义泛化能力。它不是一个新模型，而是一个**融合层**：输入是两路（或多路）带分数的排名，输出是统一的 top-k。\n一个具体数字：假设每路各取 top-50，融合后候选池最多 100 条，最终给生成端 10 条。若某相关文档只在词法通道排第 47、在语义通道未进前 50，融合层仍有机会靠「两路都出现」把它抬进前 10；而任何单路方案都看不到它。RRF 的原始动机正是：不同检索器的分数**量纲与分布完全不同**，直接相加没有意义，改用**秩**作为可比的公共货币。\n典型工程配置是「BM25 top-100 + 向量 ANN top-100 → RRF(k=60) → 取前 50 交给重排」，其中 60 是广泛使用的经验值，但并非理论最优（见消融实验）。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "先看两个具体的**失败模式**。用户问「E503 网关超时怎么排查」：词法通道靠 `E503` 精确命中排第一；向量通道把 `E503` 与 `E502` 平滑到几乎同一方向，可能把「上游无效响应」的文档排在前面。反过来用户问「忘记登录凭据怎么办」：词法通道对「密码重置流程」给出 0 分，只有向量通道能召回。\n单靠任何一路都会在这两类查询上交替翻车；更麻烦的是**无法事先知道当前查询属于哪一类**。混合检索的价值就在于不去做这个分类，而是让两路都出候选，再由融合层做证据聚合。\n第二个动机是**分数不可比**：BM25 没有上界（本例可达 10.166），余弦被限制在 [−1,1]（本例最高 0.589），且 BM25 的最大值随查询词项数、IDF 分布剧烈变化。直接线性相加等于让词法通道永久主导；min-max 归一化看似解决了量纲，却把「该查询所有文档都不相关」的情形强行拉伸出 0 到 1 的虚假置信度，还会被单个离群高分压缩其余全部差异。\n第三个动机是**运维弹性**：某一路超时、索引损坏或模型升级时，融合层可以退化为单路并打点告警，而不必让整个检索不可用。这是[检索流水线](course:retrieval-pipeline)必须显式设计的降级点。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "**Reciprocal Rank Fusion** 对每条文档累加其各路排名的倒数：\n\n```math\n\\begin{aligned} &RRF(d) = \\sum _{c\\in C} w_c / (k + rank_c(d)) &score_norm(d) = \\alpha  \\cdot  norm(s_dense(d)) + (1-\\alpha ) \\cdot  norm(s_bm25(d)) &norm(s) = (s - \\operatorname{min} S) / (\\operatorname{max} S - \\operatorname{min} S) \\end{aligned}\n```\n其中 C 是通道集合，$\\operatorname{rank\\_c}(d)$ 是文档 d 在通道 c 中的 1 起始排名，$w_c$ 是通道权重，k 是秩偏移常数，α 是加权融合里语义通道的占比，$\\operatorname{norm}$ 为 min-max 归一化。\nRRF 的关键性质：**只依赖秩，不依赖分数**，因此天然免疫量纲差异与离群值。k 控制头部与尾部的相对权重：以 k = 60 为例，rank 1 贡献 1/61 ≈ 0.01639，rank 3 贡献 1/63 ≈ 0.01587，两者仅差约 3%；而 k = 1 时 rank 1 是 0.5、rank 3 是 0.25，差 2 倍。所以 k 越小越「头部优先」，k 越大越接近「各路等权投票」。两路都排第 1 的文档得 2/61 ≈ 0.03279，必然高于任何只在单路排第 1 的文档（约 0.01639 + 尾部小项），这就是**多通道一致性获得奖励**的数学来源。\n定量例子（对应实现）：查询「忘记登录凭据怎么办」，词法排名 [0,1,4,...]、语义排名 [5,1,2,0,4,3]。文档 1 是词法第 2、语义第 2，RRF 得分 1/62 + 1/62 ≈ 0.03226；文档 0 是词法第 1、语义第 6，得 1/61 + 1/66 ≈ 0.03154；文档 5 是语义第 1、词法第 6，同样约 0.03154，二者并列第二。融合后文档 1 升到首位，正是「两路共同支持」压过「单路强支持」。\n加权融合的 α 有明确语义：α = 0 退化为纯词法，α = 1 退化为纯语义。它的代价是归一化依赖当前候选集分布，当两路的候选集合不同（常见！）时，$\\operatorname{min}/\\operatorname{max}$ 的参考系不一致，同一文档在不同查询下得到不可比的归一化分数。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "融合层位于两路召回之后、重排之前：\n\n```diagram\n                    ┌──▶ 词项分析 ──▶ 倒排链 ──▶ BM25 top-100 (id, s_bm25)\n查询 ──┬────────────┤                                      │\n       │            └──▶ 查询编码 ──▶ ANN ──▶ 向量 top-100 (id, s_dense)\n       │                                                   │\n       ▼                                                   ▼\n  元数据过滤(权限/时间/租户) ──────────────────▶ 候选并集 + 过滤器\n                                                          │\n                                    ┌─────────────────────┴──────────┐\n                                    ▼                                ▼\n                            RRF(k=60, w_c)                 min-max 加权(α)\n                                    └──────────────┬─────────────────┘\n                                                   ▼\n                              统一 top-50 ──▶ 去重 ──▶ 重排 ──▶ top-k\n```\n组件职责：两路各自独立打分与截断；元数据过滤在融合前作用于两路，避免无权限文档靠融合「洗白」；融合层输出统一排序；去重按 `chunk_id` 或内容哈希处理重叠块。时序上，两路应**并发**执行并设置各自超时：任一路超时就用另一路结果继续，同时把 `degraded=true` 写入日志与监控指标，而不是让整体请求失败。\n必须记录的可观测字段：每路耗时、返回条数、融合后各路的贡献占比、降级次数。没有这些字段，「融合权重是否合理」只能靠猜。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "下面给出**完整可运行的混合检索实现**：同一份语料上分别跑 BM25 与向量通道，再对比 RRF 与 min-max 加权和两种融合。代码只用标准库，`zlib.crc32` 保证哈希跨进程确定。\n\n```python\nimport math, zlib\nfrom collections import Counter, defaultdict\n\ndocs = [\n    \"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"账号凭据找回：无法登录时重新设置口令的操作步骤\",\n    \"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比\",\n    \"HNSW 索引的内存开销与查询延迟权衡\",\n    \"密码重置后仍无法登录：检查邮箱验证码是否过期\",\n    \"错误码 E503 表示网关超时，E502 表示上游无效响应\",\n]\nN = len(docs)\n\n# ---------- 通道 A：BM25 词法 ----------\ndef terms(text):\n    s = \"\".join(ch for ch in text.lower() if not ch.isspace())\n    return [s[i:i+2] for i in range(len(s) - 1)]\n\npostings = defaultdict(dict)\nlengths = []\nfor i, d in enumerate(docs):\n    tf = Counter(terms(d)); lengths.append(sum(tf.values()))\n    for t, f in tf.items(): postings[t][i] = f\navgdl = sum(lengths) / N\nK1, B = 1.2, 0.75\n\ndef idf(t):\n    df = len(postings.get(t, {}))\n    return math.log(1 + (N - df + 0.5) / (df + 0.5))\n\ndef bm25_scores(q):\n    out = [0.0] * N\n    for t in set(terms(q)):\n        for i, tf in postings.get(t, {}).items():\n            out[i] += idf(t) * tf * (K1 + 1) / (tf + K1 * (1 - B + B * lengths[i] / avgdl))\n    return out\n\n# ---------- 通道 B：向量语义（确定性哈希嵌入作示意） ----------\nDIM = 64\ndef embed(text):\n    v = [0.0] * DIM\n    s = text.lower().replace(\" \", \"\")\n    for g, c in Counter([s[i:i+3] for i in range(max(1, len(s)-2))]).items():\n        v[zlib.crc32(g.encode(\"utf8\")) % DIM] += c\n    n = math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\ndef dot(a, b): return sum(x*y for x, y in zip(a, b))\nD = [embed(d) for d in docs]\ndef dense_scores(q): return [dot(embed(q), d) for d in D]\n\n# ---------- 融合 1：Reciprocal Rank Fusion ----------\ndef rrf(rankings, k=60, weights=None):\n    \"\"\"rankings: 各通道按分数降序的 doc_id 列表；按秩而非分数累加。\"\"\"\n    weights = weights or [1.0] * len(rankings)\n    fused = defaultdict(float)\n    for ranking, w in zip(rankings, weights):\n        for r, doc_id in enumerate(ranking, 1):\n            fused[doc_id] += w / (k + r)\n    return sorted(fused, key=lambda i: -fused[i]), dict(fused)\n\n# ---------- 融合 2：min-max 归一化后加权求和 ----------\ndef minmax(s):\n    lo, hi = min(s), max(s)\n    return [(x - lo) / (hi - lo) if hi > lo else 0.0 for x in s]\ndef weighted(a, b, alpha=0.5):\n    na, nb = minmax(a), minmax(b)\n    return [alpha * na[i] + (1 - alpha) * nb[i] for i in range(N)]\n\ndef rank(s): return sorted(range(N), key=lambda i: -s[i])\n\nfor q in [\"忘记密码 邮箱验证码\", \"E503 网关超时\", \"忘记登录凭据怎么办\"]:\n    a, b = bm25_scores(q), dense_scores(q)\n    ra, rb = rank(a), rank(b)\n    fused, fs = rrf([ra, rb])\n    w = rank(weighted(a, b, 0.5))\n    print(\"q =\", q)\n    print(\"  bm25 :\", ra[:3], [round(a[i], 3) for i in ra[:3]])\n    print(\"  dense:\", rb[:3], [round(b[i], 3) for i in rb[:3]])\n    print(\"  rrf  :\", fused[:3], [round(fs[i], 5) for i in fused[:3]])\n    print(\"  wsum :\", w[:3])\nprint(\"rrf_example rank1 =\", round(1/61, 5), \"rank3 =\", round(1/63, 5),\n      \"both_rank1 =\", round(2/61, 5))\nassert 5 in rrf([rank(bm25_scores(\"E503 网关超时\")), rank(dense_scores(\"E503 网关超时\"))])[0][:3]\nprint(\"OK\")\n```\n\n预期结果：三个查询各打印四行 `bm25 / dense / rrf / wsum` 的前三名。查询「忘记密码 邮箱验证码」两路都把文档 0、4 排在前列，RRF 分数 0.03279、0.03226；查询「E503 网关超时」中词法通道独占精确串优势（文档 5 得 10.166），而加权和把语义通道的文档 4 挤进第二名，RRF 仍把 5 稳在首位；查询「忘记登录凭据怎么办」里词法首位是文档 0、语义首位是文档 5（不相关），RRF 融合后把语义相关且词法第二的文档 1 抬到第一（分数 0.03226）。最后打印 `rrf_example rank1 = 0.01639 rank3 = 0.01587 both_rank1 = 0.03279` 与 `OK`。\n\n第二段是**可复现的参数消融脚本**，把上一步的两路排名固化为评估输入，用 nDCG@3 扫描 RRF 的 k 与通道权重：\n\n```python\n# 消融脚本：把上一步打印的两路排名作为固定评估输入，扫描 RRF 的 k 与通道权重。\n# rel 是人工标注的相关文档集合；用 nDCG@3 衡量，位置折扣让排序差异可见。\nimport math\n\nCASES = [\n    {\"q\": \"忘记密码 邮箱验证码\", \"bm25\": [0, 4, 1, 2, 3, 5],\n     \"dense\": [0, 4, 2, 1, 3, 5], \"rel\": {0, 4, 1}},\n    {\"q\": \"E503 网关超时\", \"bm25\": [5, 0, 1, 2, 3, 4],\n     \"dense\": [5, 4, 0, 1, 2, 3], \"rel\": {5, 4}},\n    {\"q\": \"忘记登录凭据怎么办\", \"bm25\": [0, 1, 4, 2, 3, 5],\n     \"dense\": [5, 1, 2, 0, 4, 3], \"rel\": {0, 1, 4}},\n]\n\ndef rrf(rankings, k, weights):\n    s = {}\n    for ranking, w in zip(rankings, weights):\n        for r, d in enumerate(ranking, 1):\n            s[d] = s.get(d, 0.0) + w / (k + r)\n    return sorted(s, key=lambda d: -s[d])\n\ndef ndcg_at(pred, rel, k=3):\n    dcg = sum((1.0 if d in rel else 0.0) / math.log2(i + 2)\n              for i, d in enumerate(pred[:k]))\n    idcg = sum(1.0 / math.log2(i + 2) for i in range(min(len(rel), k)))\n    return dcg / idcg\n\ndef evaluate(k, w_dense):\n    return sum(ndcg_at(rrf([c[\"bm25\"], c[\"dense\"]], k, [1.0, w_dense]), c[\"rel\"])\n               for c in CASES) / len(CASES)\n\nprint(\"k sweep (w_dense=1.0):\")\nfor k in (1, 10, 60, 200):\n    print(f\"  k={k:3d} mean_nDCG@3={evaluate(k, 1.0):.3f}\")\nprint(\"weight sweep (k=60):\")\nfor w in (0.0, 0.5, 1.0, 2.0):\n    per = [ndcg_at(rrf([c[\"bm25\"], c[\"dense\"]], 60, [1.0, w]), c[\"rel\"])\n           for c in CASES]\n    print(f\"  w_dense={w:3.1f} mean={sum(per)/3:.3f} per_query={[round(x,3) for x in per]}\")\nassert evaluate(60, 1.0) > 0.5\nprint(\"OK\")\n```\n\n预期结果：$k=1$ 时 mean_nDCG@3 约 0.895，k 取 10/60/200 都稳定在约 0.793，说明 k 主要影响头部权重的锐度而非整体可用性；权重扫描给出 $w_dense=0.0/0.5 \\to 0.871$、$1.0 \\to 0.793$、$2.0 \\to 0.796$，且 $per_query$ 显示不同查询的最优权重并不一致（例如 2.0 时第二个查询升到 0.920，第三个掉到 0.704）。结论不是「某个权重最好」，而是**必须在自有标注集上扫描并分层看**，最后打印 `OK`。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**企业知识库（含大量编号）**：错误码、工单号、产品型号占比高。配置词法权重不低于语义（消融脚本中 $w_dense=0.5$ 优于 1.0），k 取 60，两路各取 top-100；对编号类查询可动态提高词法权重，但要基于查询特征分类器并在标注集上验证，不要靠关键字规则硬切。\n**面向消费者的自然语言问答**：查询以描述性长句为主，语义通道应占优，$w_dense$ 可提到 1.0–2.0，同时保留词法通道兜底人名、地名与生僻专名。注意消融显示提高语义权重会伤害某些查询（第三个查询掉到 0.704），所以要做**分层评估**：按「是否含精确串」「查询长度」「领域」分组看 nDCG，而不是只看总体均值。\n**多表示检索**：如 BGE-M3 一类模型同时输出稠密向量、稀疏词项权重与多向量交互分数，本质上是把两路能力放进一个模型，仍需在融合层做加权与消融；它降低了运维复杂度，但没有消除「哪一路该信多少」的决策。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方面 | 优势 | 代价与边界 |\n|---|---|---|\n| 召回覆盖 | 精确串与语义互补，降低单路翻车率 | 两路都要建索引、编码与维护，成本翻倍 |\n| 鲁棒性 | RRF 不看分数，免疫量纲与离群值 | 丢失分数强度信息（「强第一」与「勉强第一」等价） |\n| 可调性 | k 与 w_c 可扫描优化 | 最优权重随查询类别变化，无全局解 |\n| 延迟 | 两路可并发 | P99 受较慢一路支配，需超时降级 |\n| 归一化融合 | 保留分数强度，α 语义直观 | 参考系随候选集漂移，候选集合不同会失真 |\n\n常见误用：把 BM25 分数与余弦直接相加；把 RRF 的 k 当成「召回条数」；两路取不同候选数却不调整权重；融合后再做权限过滤（无权限文档已占用名额）；只看总体 nDCG 不做分组评估；忽略某路超时后的降级标记，导致线上质量缓慢劣化却无告警。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[关键词检索](course:keyword-search)提供精确串与可解释的词项贡献，[语义检索](course:semantic-search)提供同义与改写泛化；本课不重复两者的公式，只处理**它们的排序如何合并**。\n[重排模型](course:rerankers)接收融合后的候选并用交叉编码器精排，融合层的召回上界直接约束重排的收益上限——没进候选的文档重排永远看不到。\n[检索流水线](course:retrieval-pipeline)负责把并发、超时、降级、去重与监控落进工程实现；[检索评估](course:retrieval-evaluation)提供 recall@k、nDCG 与分组分析，用来判断 k、权重与候选数是否真的改善。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：复现两种融合的差异，并亲手做出「没有全局最优权重」的证据。\n**步骤**：\n1. 运行主实现，记录三个查询的四行排名，特别核对「忘记登录凭据怎么办」中 RRF 把文档 1 抬到首位。\n2. 把主实现里 `rrf` 的 k 改成 1，重跑，观察头部名次是否更贴近单路的强第一名。\n3. 运行消融脚本，记录 k 扫描与权重扫描的表格，指出哪个查询在 $w_dense=2.0$ 时受益、哪个受损。\n4. 把 `CASES` 里第二个查询的 `dense` 排名改成完全无关的顺序，模拟向量通道故障，观察 RRF 是否仍能保住 top-3。\n**预期观察**：k 变小让头部权重更尖锐；权重扫描中不同查询的最优 w 不同；单路故障时 RRF 自动退化为另一路，这正是「融合即冗余」的价值。\n**思考题**：(1) 为什么 RRF 不需要归一化，却仍需要权重 w_c？提示：权重表达的是对通道整体可靠性的先验，而非对分数尺度的修正。(2) 融合后再过滤会浪费候选名额，如何在不牺牲延迟的前提下修正？提示：把过滤下推到两路召回，或在融合时把候选池放大到 k 的数倍再截断。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：为什么不能把 BM25 分数与余弦直接相加？\n**考察点**：量纲与分布意识。**回答要点**：BM25 无上界且随查询词项数与 IDF 变化，余弦在 [−1,1]；相加等于让词法通道主导。可用按秩融合，或先做归一化/校准并验证参考系一致。\n\n### 问题二：RRF 的 k 起什么作用，取 60 是理论最优吗？\n**考察点**：公式理解与实证态度。**回答要点**：k 是秩偏移，控制头部与尾部的相对权重，k 小则头部优先、k 大接近等权投票；60 是常用经验值，消融实验显示 k = 1 在本例 nDCG@3 更高，说明最优值依赖数据与指标，必须扫描。\n\n### 问题三：混合检索比单路好，但线上延迟翻倍，怎么设计？\n**考察点**：系统工程权衡。**回答要点**：两路并发、各自超时、任一路失败则降级为单路并打点；用较小候选数配合重排补偿；缓存高频查询的词法结果；按查询类型动态关闭不必要的一路，并用分层指标验证收益覆盖成本。\n\n### 问题四：融合后 nDCG@10 提升但答案正确率没变，可能是什么原因？\n**考察点**：分层归因。**回答要点**：改善的文档未进入最终给生成端的 top-k；或生成端受上下文位置效应影响（证据放中间被忽略）；或新召回文档与原候选近重复。应分别检查 recall@k、最终提示词中的证据覆盖率与端到端指标，而不是只盯检索指标。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Elasticsearch 的 *Reciprocal rank fusion* 官方文档，把公式、k 参数、分页与 $rank_constant$ 等工程开关与实现代码对上；再读 Azure AI Search 的 *Relevance scoring in hybrid search using Reciprocal Rank Fusion*，重点看它对「为何用秩而非分数」的说明与权重配置，两家实现的一致性是 RRF 已成为工业标准的证据。\n然后读 *Dense Passage Retrieval for Open-Domain Question Answering* 与 *BEIR*，理解稠密通道相对词法基线的优势边界，以及为什么跨领域评测里 BM25 仍是强基线——这解释了「为什么不能只留向量一路」。接着读 *M3-Embedding*，看单模型多表示（稠密 + 稀疏 + 多向量）如何改变融合层的形态。最后用 *Retrieval-Augmented Generation for Large Language Models: A Survey* 的混合检索章节把本课放回整个 RAG 系统的位置。阅读时始终带着消融脚本的那张表：k 与权重必须在自己的标注集上重新扫一遍。"
+        }
+      ],
+      "related_courses": [
+        "keyword-search",
+        "semantic-search",
+        "rerankers",
+        "retrieval-pipeline",
+        "retrieval-evaluation"
+      ],
+      "references": [
+        {
+          "title": "Reciprocal rank fusion | Elasticsearch Reference",
+          "url": "https://www.elastic.co/guide/en/elasticsearch/reference/current/rrf.html",
+          "kind": "docs",
+          "note": "读 RRF 的公式、rank_constant 与窗口大小参数，对照实现中的 k。"
+        },
+        {
+          "title": "Relevance scoring in hybrid search using Reciprocal Rank Fusion (RRF)",
+          "url": "https://learn.microsoft.com/en-us/azure/search/hybrid-search-ranking",
+          "kind": "docs",
+          "note": "读为何采用秩融合而非分数融合，以及混合检索的权重配置。"
+        },
+        {
+          "title": "Dense Passage Retrieval for Open-Domain Question Answering",
+          "url": "https://arxiv.org/abs/2004.04906",
+          "kind": "paper",
+          "note": "读稠密通道相对 BM25 的对比实验，理解两路互补的实证基础。"
+        },
+        {
+          "title": "BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models",
+          "url": "https://arxiv.org/abs/2104.08663",
+          "kind": "paper",
+          "note": "读跨领域评测中 BM25 基线依然强劲的结论，说明保留词法通道的必要性。"
+        },
+        {
+          "title": "M3-Embedding: Multi-Linguality, Multi-Functionality, Multi-Granularity Text Embeddings Through Self-Knowledge Distillation",
+          "url": "https://arxiv.org/abs/2402.03216",
+          "kind": "paper",
+          "note": "读稠密、稀疏与多向量三种表示及混合打分，理解单模型多表示融合。"
+        },
+        {
+          "title": "Retrieval-Augmented Generation for Large Language Models: A Survey",
+          "url": "https://arxiv.org/abs/2312.10997",
+          "kind": "paper",
+          "note": "读混合检索在 RAG 流水线中的位置与高级 RAG 分类。"
+        }
+      ]
+    },
+    {
+      "id": "rerankers",
+      "title": "Rerankers",
+      "title_zh": "重排模型",
+      "module_id": "rag",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "rag-embeddings"
+      ],
+      "tags": [
+        "交叉编码器",
+        "late interaction",
+        "MaxSim",
+        "两阶段检索",
+        "延迟账本"
+      ],
+      "summary": "深入掌握重排阶段：推导交叉编码器与 late interaction 的交互打分，量化两阶段检索的算力账本，实现可运行的重排循环并识别其失效边界。",
+      "learning_objectives": [
+        "解释双编码器信息瓶颈与交叉编码器的交互优势",
+        "推导 MaxSim 与交叉注意力池化的打分公式与复杂度",
+        "建立候选数、序列长度与算力开销的定量账本",
+        "实现含去重与失败模式注入的完整重排循环",
+        "说明重排为何无法修复召回缺失并给出诊断顺序"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "重排模型（reranker）位于召回之后、生成之前：对首轮检索给出的 C 个候选，用**查询与文档联合编码**的模型重新打分，输出 top-k。经典结构是两阶段检索——先用双编码器/倒排索引高召回地筛出候选，再用交叉编码器高精度地排序。\n一个具体数字：C = 100、序列长度 L = 512、隐藏维度 d = 768。双编码器在线只需 1 次查询编码，量级约 L·d² ≈ 3.0 × 10⁸ 次乘加；交叉编码器要把 `[query; doc]` 拼接成约 2L 的序列并对 100 个候选各跑一次，量级约 100 × 2L·d² ≈ 6.0 × 10¹⁰，是前者的 **200 倍**。这正是「重排只能用于小候选集」的算力原因，也是所有工程优化（蒸馏、late interaction、早退）的共同出发点。\n与[检索嵌入](course:rag-embeddings)中的双编码器相比，交叉编码器把「独立编码」换成「联合编码」，用算力换精度。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "**双编码器的信息瓶颈**：文档在离线阶段被压成一个固定维度向量，查询的具体意图、否定、数值比较、词序都无法在编码时与之交互。例如「不支持退款」与「支持退款」在向量空间里几乎重合，因为差异只在一个词与其余词的交互上。任何只靠 $\\hat{q}\\cdot \\hat{d}$ 的方法都难以表达这种细粒度条件。\n**召回与精度的目标冲突**：首轮为了保证 recall@100，必须把 ANN 参数调宽、把混合检索的候选开大，代价是候选里混入大量弱相关项。若直接把这些按原始分数塞进提示词，会挤占[上下文窗口](course:context-window)预算，还会触发位置效应——证据放在中间容易被忽略。重排把「广撒网」与「精挑选」拆成两步，让各自用合适的模型。\n**失败模式**必须提前认清：重排不产生新候选，recall@C 是它的硬上界；近重复块会同时占据多个名额；打分模型若与语料领域不匹配，可能把流畅但不相关的文档排到前面，且分数看起来同样「自信」（实现中的 `max_score = 0.625` 就是例子）。此外，交叉编码器的分数通常与温度、训练目标绑定，**不可跨模型、跨查询设统一阈值**，只应作为相对排序信号。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "**交叉编码器**把查询与文档拼接后过 Transformer，用 [CLS] 或池化输出一个标量：\n\n```math\n\\begin{aligned} &h = Encoder([CLS] q [SEP] d [SEP]) ,  s(q,d) = W\\cdot pool(h) + b &MaxSim(q,d) = \\sum _{i=1}^{|q|} max_{j=1}^{|d|} (q_i \\cdot  d_j) \\end{aligned}\n```\n其中 q_i、d_j 是上下文化 token 表示，W、b 是打分头参数。$s(q,d)$ 的每一次计算都让查询 token 通过自注意力**直接看到**文档 token，因此能表达否定、共指与词序；代价是复杂度 O(C·(L_q+L_d)²·d)，无法预计算文档表示。\n`MaxSim` 是 late interaction（ColBERT）的打分：文档 token 表示仍可离线预计算，查询时只做「每个查询 token 取与文档 token 的最大内积再求和」。它把全交互近似成逐 token 最大匹配，复杂度降为 O(C·|q|·|d|·d)，在精度与可预计算性之间取中间点。数值例子：实现中查询「忘记登录凭据怎么办」对文档 0 的 MaxSim 为 0.5833，对文档 2（KV 缓存）为 0.4624，差距来自「凭据/登录/密码」类 token 能否在文档里找到强匹配。\n训练目标通常分三类：**pointwise**（对每对打相关分/二分类）、**pairwise**（让正样本分数高于负样本，用 hinge 或 logistic 损失）、**listwise**（对整个候选列表优化排列概率或 nDCG 的近似）。listwise 更贴近最终指标，但需要成组标注与更大批量。\n蒸馏是常见工程手段：用交叉编码器给大量 (q, d) 打软标签，再训练双编码器去拟合，把部分交互能力「编译」进可预计算的向量里，从而在不增加在线算力的前提下提升首轮召回。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "两阶段检索的完整数据流：\n\n```diagram\n离线: 语料 ──▶ 双编码器 ──▶ 文档向量索引 (N×d)\n                                  │\n在线: 查询 ──▶ 查询编码 ──▶ ANN / 混合检索 ──▶ 候选 C (含 chunk_id, 分数)\n                                  │\n                                  ▼\n                    去重(内容哈希 / Jaccard 阈值)\n                                  │\n                                  ▼\n       ┌─ 交叉编码器: 对每对 [q; d] 前向 ─▶ 标量分数 ─┐\n       └─ 或 late interaction: MaxSim 查表 ─────────┘\n                                  │\n                     按新分数排序 + 业务规则(时效/权限)\n                                  ▼\n                  top-k (k ≪ C) ──▶ 上下文构造 ──▶ 生成\n```\n组件职责：首轮负责 recall@C，去重负责消除近重复，重排负责精度，业务规则在最后阶段做确定性约束。时序上，去重必须在重排**之前**，否则近重复块会同时消耗 C 个交叉打分名额（实现里文档 4 分数最高，先重排后去重会浪费算力甚至选错副本）。\n关键监控量：recall@C（重排上界）、重排前后 nDCG@k 的差值（重排净收益）、单个候选平均打分耗时、候选数 C 与最终 k 的比值。若重排净收益接近 0，应回头检查候选集或换打分模型，而不是继续调 k。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "第一段实现**可运行的 token 级交互打分**：把查询与文档各自的词项映射成向量，构造两两交互矩阵，分别实现 late interaction 的 MaxSim 与双向池化的交叉打分，并给出延迟账本。这是交叉编码器 / ColBERT 的最小可复现原型，不依赖任何模型权重。\n\n```python\nimport math, zlib\nfrom collections import Counter\n\nDIM = 48\ndef toks(text):\n    s = \"\".join(ch for ch in text.lower() if not ch.isspace())\n    return [s[i:i+2] for i in range(len(s)-1)]\ndef tv(t):\n    \"\"\"把一个词项映射成确定性稀疏方向的稠密向量，模拟上下文 token 表示。\"\"\"\n    v = [0.0]*DIM\n    h = zlib.crc32(t.encode(\"utf8\"))\n    for j in range(3):\n        v[(h >> (7*j)) % DIM] += 1.0\n    n = math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\ndef dot(a,b): return sum(x*y for x,y in zip(a,b))\ndef qd_vectors(q, d):\n    return [tv(t) for t in toks(q)], [tv(t) for t in toks(d)]\n\n# 1) Late interaction / MaxSim：查询 token 与文档 token 的两两交互矩阵\ndef maxsim(q, d):\n    Q, Dv = qd_vectors(q, d)\n    return sum(max(dot(qt, dt) for dt in Dv) for qt in Q) / len(Q)\n\n# 2) 拼接式交叉打分：把 query+doc 视为单序列，统计共现交互强度\ndef cross_score(q, d):\n    Q, Dv = qd_vectors(q, d)\n    # 双向注意力式聚合：每行/每列取最大值再平均，近似交叉注意力的池化\n    row = sum(max(dot(qt, dt) for dt in Dv) for qt in Q)/len(Q)\n    col = sum(max(dot(qt, dt) for qt in Q) for dt in Dv)/len(Dv)\n    return 0.5*row + 0.5*col\n\ndocs = [\n    \"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"账号凭据找回：无法登录时重新设置口令的操作步骤\",\n    \"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比\",\n    \"密码重置后仍无法登录：检查邮箱验证码是否过期\",\n]\nq = \"忘记登录凭据怎么办\"\nprint(\"doc  maxsim  cross\")\nfor i,d in enumerate(docs):\n    print(f\"  {i}   {maxsim(q,d):.4f}  {cross_score(q,d):.4f}\")\n\n# 延迟账本：双塔只需 1 次查询编码；交叉编码器要对 C 个候选各跑 1 次拼接前向\nC, L, d_model = 100, 512, 768\nbi_flops = L * d_model * d_model          # 查询编码一次（数量级）\ncross_flops = C * (2*L) * d_model * d_model  # C 次拼接序列前向\nprint(\"candidates =\", C, \"cross/bi flops ratio =\", round(cross_flops/bi_flops, 1))\nassert maxsim(q, docs[0]) > maxsim(q, docs[2])\nprint(\"OK\")\n```\n\n预期结果：打印四行 `maxsim` 与 `cross` 分数，语义相关的文档 0（0.5833 / 0.4583）与文档 1（0.5229 / 0.4406）明显高于讲 KV 缓存的文档 2（0.4624 / 0.3957）；`candidates = 100 cross/bi flops ratio = 200.0`，最后 `OK`。这个 200× 的数量级解释了一切工程设计：交叉打分只能作用于小候选集，不能用于全库。\n\n第二段是**端到端重排循环**，含去重与失败模式注入：\n\n```python\n# 端到端重排循环：候选 → 交叉式打分 → 排序 → 近重复抑制 → top-k\nimport math, zlib\nfrom collections import Counter\nDIM = 48\ndef toks(t):\n    s = \"\".join(c for c in t.lower() if not c.isspace())\n    return [s[i:i+2] for i in range(len(s)-1)]\ndef tv(t):\n    v=[0.0]*DIM; h=zlib.crc32(t.encode(\"utf8\"))\n    for j in range(3): v[(h>>(7*j))%DIM]+=1.0\n    n=math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\ndef dot(a,b): return sum(x*y for x,y in zip(a,b))\ndef maxsim(q,d):\n    Q=[tv(t) for t in toks(q)]; Dv=[tv(t) for t in toks(d)]\n    return sum(max(dot(a,b) for b in Dv) for a in Q)/len(Q)\ndef jaccard(a,b):\n    A,B=set(toks(a)),set(toks(b))\n    return len(A&B)/len(A|B) if A|B else 0.0\n\ndef dedup(cand, dup=0.5):\n    \"\"\"召回后、重排前按内容相似度抑制近重复，保留先出现的规范块。\"\"\"\n    kept=[]\n    for i in range(len(cand)):\n        if all(jaccard(cand[i], cand[j]) < dup for j in kept): kept.append(i)\n    return kept\n\ndef rerank(query, cand, k=3, dup=0.5):\n    \"\"\"返回 (选中下标, 全量分数, 去重后下标)。\"\"\"\n    kept = dedup(cand, dup)\n    scores=[maxsim(query,d) for d in cand]\n    order=sorted(kept, key=lambda i:-scores[i])\n    return order[:k], scores, kept\n\ndocs = [\n    \"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"账号凭据找回：无法登录时重新设置口令的操作步骤\",\n    \"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比\",\n    \"密码重置后仍无法登录：检查邮箱验证码是否过期\",\n    \"密码重置流程：登录页忘记密码后用邮箱验证码设置新凭据\",  # 近重复\n]\nq=\"忘记登录凭据怎么办\"\nsel, sc, kept = rerank(q, docs)\nprint(\"scores =\", [round(x,3) for x in sc])\nprint(\"reranked top-3 =\", sel)\nprint(\"kept after dedup =\", kept, \"suppressed =\", 4 not in kept)\n\n# 失败模式注入：正确文档从未进入候选集\nbroken = [docs[2], docs[3], docs[4]]\nsel2, sc2, kept2 = rerank(q, broken)\nprint(\"degraded top-3 =\", [broken[i][:20] for i in sel2],\n      \"max_score =\", round(max(sc2),3))\nassert 0 in sel and 4 not in kept and docs[0] not in broken\nprint(\"OK\")\n```\n\n预期结果：`scores = [0.583, 0.523, 0.462, 0.481, 0.625]`，说明近重复文档 4 的打分甚至最高；`kept after dedup = [0, 1, 2, 3]` 与 `suppressed = True` 表明去重在重排前移除了它，`reranked top-3 = [0, 1, 3]`。随后注入「正确文档从未进入候选集」的失败模式，重排仍给出 `max_score = 0.625` 的自信结果却全是不相干内容，最后打印 `OK`。**重排只会重新排列它看到的东西**：分数高不代表候选集完整，这是最容易被指标掩盖的失效。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**高精度企业问答**：C = 100、k = 5，用交叉编码器重排。配置上把候选数从 50 提到 100 通常比换更大重排模型更划算，因为前者提升的是 recall@C 这个硬上界；同时监控 P99，若打分耗时占比过高，可改用 late interaction 或把长文档先做句子级裁剪再送入交叉编码器。\n**成本敏感的高并发检索**：用蒸馏把交叉编码器能力压进双编码器，在线只保留轻量重排（如 MaxSim + 少量业务规则）；或按查询难度动态决定 C——精确串查询跳过重排，描述性长句才启用。判断依据是离线标注集上分层的 nDCG 收益与耗时曲线。\n**代码与法条检索**：结构比语义更关键，可在重排分数上叠加确定性业务规则（条号匹配、生效日期、权限），避免纯神经打分把「已废止条款」排到前面。注意规则应是硬约束或独立乘数，不要与不可比的神经分数直接相加。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方面 | 优势 | 代价与边界 |\n|---|---|---|\n| 交叉编码器 | 细粒度交互，精度最高 | O(C·L²·d)，不可预计算，延迟随 C 线性增长 |\n| Late interaction | 文档表示可预计算，精度折中 | 存储 token 级向量，内存可放大数十倍 |\n| 蒸馏进双编码器 | 在线零额外算力 | 只迁移部分交互能力，需大量软标签与再训练 |\n| 去重 | 释放候选名额，避免近重复占坑 | 阈值过严会误删本应并列的证据 |\n| 两阶段整体 | 召回与精度解耦，参数可分别调 | 链路变长，故障定位需分层指标 |\n\n常见误用：用 recall@k 评估重排（它不产生新候选，应看 nDCG@k 或 Precision@k）；把重排分数当绝对置信度设阈值；先重排后去重；候选数固定不变却不断升级更大的重排模型；忽略 `[q; d]` 拼接后的截断——查询加文档超过模型最大长度时，末尾证据会被静默切掉。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[注意力机制](course:attention-mechanism)提供交叉编码器「让查询 token 看到文档 token」的基本运算；本课不重复推导注意力公式，只关注把这种交互用于**排序**时的目标函数与算力代价。\n[检索嵌入](course:rag-embeddings)讲双编码器为何可预计算，[语义检索](course:semantic-search)与[混合检索](course:hybrid-search)决定候选集 C 的组成——它们共同设定重排的 recall@C 上界。\n[检索流水线](course:retrieval-pipeline)把去重、并发打分、超时降级与监控落进工程实现，是重排从模型变成服务的载体。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：量化重排的算力账本与硬上界，观察去重位置的影响。\n**步骤**：\n1. 运行第一段代码，记录 `cross/bi flops ratio = 200.0`；把 $C$ 改成 20 与 500，观察比值如何线性变化。\n2. 运行第二段代码，记录 `kept after dedup` 与 `reranked top-3`。\n3. 把去重移到重排之后（先排序再去重），比较 top-3 是否变化、被浪费的打分次数。\n4. 观察 `degraded` 分支：正确文档不在候选集时分数仍很高，思考需要哪个指标才能发现这个问题。\n**预期观察**：算力比值与 C 成正比；去重后置会让近重复副本占据首位；degraded 分支下所有重排指标都可能「看起来正常」，只有 recall@C 或端到端答案评估能暴露召回缺失。\n**思考题**：(1) 为什么 MaxSim 可以离线预计算文档表示，而交叉编码器不行？提示：前者的文档 token 表示不依赖查询，后者每层自注意力都把查询混入文档表示。(2) 若把 C 从 100 降到 20，重排净收益和端到端质量分别怎么变？提示：延迟改善，但 recall@C 下降，需在同一标注集上同时测 nDCG@k 与 recall@C 才能判断。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：交叉编码器比双编码器好在哪里，代价是什么？\n**考察点**：信息瓶颈与算力账本。**回答要点**：拼接后自注意力让查询与文档逐 token 交互，能表达否定、词序与共指；代价是文档表示不可预计算，需对 C 个候选各跑一次前向，算力约为双编码器的 2C 倍量级。\n\n### 问题二：重排后 nDCG@5 没提升，如何系统排查？\n**考察点**：分层归因。**回答要点**：先看 recall@C 是否已接近 1（上界问题），再看去重是否误删，再看拼接截断与领域不匹配，最后看标注质量与指标口径；若 recall@C 低，升级重排模型无用。\n\n### 问题三：ColBERT 的 MaxSim 属于 late interaction，它折中了什么？\n**考察点**：结构理解。**回答要点**：文档 token 向量可离线算，查询时做逐 token 最大内积求和，保留细粒度匹配又避免全交互前向；代价是 token 级向量存储膨胀，且最大池化丢失部分上下文组合信息。\n\n### 问题四：如何把交叉编码器的能力用到首轮召回？\n**考察点**：蒸馏与工程取舍。**回答要点**：用它对大量 (q,d) 打软标签，训练双编码器拟合分数或排序，再重建索引；也可作为难负样本挖掘器提供高质量负例。注意蒸馏后需重新评估 ANN 索引与嵌入维度是否变化。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Passage Re-ranking with BERT*，这是把 `[q; d]` 拼接做逐对打分的原始工作，重点看输入构造、训练目标与相对基线（BM25）的提升幅度；再读 *Multi-Stage Document Ranking with BERT*，理解「召回 → 重排」级联中各阶段候选数如何影响最终指标，与实现里的 recall@C 上界呼应。\n然后读 *ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT*，把 MaxSim 公式与第一段代码逐行对应，并注意它为预计算付出的存储代价。接着看 *MTEB* 里的 reranking 任务子集，学习用统一口径比较重排模型；最后用 *Retrieval-Augmented Generation for Large Language Models: A Survey* 的重排章节理解它在完整 RAG 流水线中的位置。阅读时始终保留两个数字：C 与 k，以及它们之间被重排改变的排序质量。"
+        }
+      ],
+      "related_courses": [
+        "rag-embeddings",
+        "semantic-search",
+        "hybrid-search",
+        "retrieval-pipeline",
+        "attention-mechanism"
+      ],
+      "references": [
+        {
+          "title": "Passage Re-ranking with BERT",
+          "url": "https://arxiv.org/abs/1901.04085",
+          "kind": "paper",
+          "note": "读交叉编码器逐对打分的输入构造与训练目标，是两阶段检索的原始依据。"
+        },
+        {
+          "title": "Multi-Stage Document Ranking with BERT",
+          "url": "https://arxiv.org/abs/1910.14424",
+          "kind": "paper",
+          "note": "读级联检索中各阶段候选数与最终指标的关系，对应 recall@C 上界。"
+        },
+        {
+          "title": "ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT",
+          "url": "https://arxiv.org/abs/2004.12832",
+          "kind": "paper",
+          "note": "读 late interaction 与 MaxSim 打分，以及预计算带来的存储代价。"
+        },
+        {
+          "title": "MTEB: Massive Text Embedding Benchmark",
+          "url": "https://arxiv.org/abs/2210.07316",
+          "kind": "paper",
+          "note": "读 reranking 任务子集与统一评测口径，用于比较重排模型。"
+        },
+        {
+          "title": "Retrieval-Augmented Generation for Large Language Models: A Survey",
+          "url": "https://arxiv.org/abs/2312.10997",
+          "kind": "paper",
+          "note": "读重排在 RAG 流水线中的位置与高级 RAG 中的重排优化。"
+        }
+      ]
+    },
+    {
+      "id": "retrieval-pipeline",
+      "title": "Retrieval Pipeline",
+      "title_zh": "检索流水线",
+      "module_id": "rag",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "chunking",
+        "hybrid-search",
+        "rerankers"
+      ],
+      "tags": [
+        "编排",
+        "超时降级",
+        "RRF",
+        "可观测性",
+        "缓存"
+      ],
+      "summary": "掌握把切分、双路召回、融合、重排编排成可运维系统的方法，理解延迟预算、超时降级与可观测性，并能实现带失败模式注入的完整流水线。",
+      "learning_objectives": [
+        "描述检索流水线各阶段的输入输出与失败边界",
+        "建立分阶段延迟预算与超时降级策略",
+        "实现双路召回、融合、重排与降级的可运行流水线",
+        "说明去重、缓存与元数据过滤应放在链路的哪个位置",
+        "设计定位质量退化的分层可观测指标"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "检索流水线是把[文档切分](course:chunking)、词法/语义召回、[混合检索](course:hybrid-search)融合、[重排模型](course:rerankers)精排等独立组件**编排成一次请求**的工程层。它不产生新的检索算法，只决定组件的执行顺序、并发方式、超时、降级与结果契约。\n一个具体数字：若端到端 P99 预算是 300 ms，典型拆分可能是查询编码 20 ms、双路召回并发 80 ms、融合与去重 10 ms、重排 150 ms、构造上下文 20 ms，留 20 ms 余量。注意双路是**并发**的，所以预算取较慢一路而不是两者之和；任何阶段串行化都会直接吃掉余量。流水线设计的本质是给每个阶段分配明确的**时间预算与失败语义**。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "「每个组件单独都正确，组合起来却不可用」是常见故障。第一类是**延迟串联**：两路召回顺序执行使 P99 翻倍；重排没有超时，某个慢候选拖垮整个请求。\n第二类是**静默降级**：语义通道超时后直接返回空列表，融合层照常运行，结果看起来「有 top-k」，实际只剩词法一路；没有 `degraded` 标记就没有任何告警。实现里的 timeout run 正是这个场景。\n第三类是**过滤与去重的时序错误**：权限过滤放在融合之后，无权限文档已经占用候选名额甚至被重排打高分；去重放在重排之后，近重复块白白消耗昂贵的交叉打分。\n第四类是**不可观测**：只记录总延迟和最终 k 条文本，出问题时无法判断是切分、索引、融合还是重排的锅。缺少每阶段耗时、每路返回条数、降级次数的 trace，调参只能靠猜。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "流水线的核心是一个**带超时约束的阶段图**：\n\n```math\n\\begin{aligned} &T_total = T_encode + \\operatorname{max}(T_bm25, T_dense) + T_fuse + T_rerank + T_build &\\text{约束:}T_total \\le  SLA,  \\text{每阶段单独设置}timeout_i \\text{与降级动作} \\end{aligned}\n```\n其中 $\\operatorname{max}$ 体现两路并发，$T_rerank \\approx C \\cdot t_pair$ 与候选数 C 成正比（t_pair 是单对交叉打分耗时）。以 C = 100、t_pair = 1.5 ms 为例，重排约 150 ms；若 SLA 从 300 ms 压到 200 ms，最直接的手段是把 C 降到 60（约 90 ms），而不是换更大模型——这也是为什么候选数是流水线的**头号调参旋钮**。\n状态机视角：每个阶段有三种结果——成功、超时、异常。成功则继续；超时或异常则执行降级动作（跳过该路、缩小 C、返回上一级候选、使用缓存），并置 `degraded=true`。降级必须**收敛**：不能让降级路径再触发另一个可能失败的组件，否则会级联失败。\n缓存放在两个位置最有效：查询级结果缓存（高频完全相同查询）与文档级编码缓存（避免重复编码）。缓存键必须包含查询文本、过滤条件、索引版本与模型版本，否则升级嵌入模型后会命中旧空间的脏结果。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "一次请求的完整阶段图：\n\n```diagram\n查询 + 权限上下文\n      │\n      ├─▶ 查询改写/归一化 ──▶ 缓存查询 ──▶ 命中? ──▶ 直接返回\n      │                                       否\n      ▼\n  并发扇出 ┌──▶ BM25 召回 (timeout_1) ──▶ top-C1\n           └──▶ ANN 召回   (timeout_2) ──▶ top-C2\n                     │  任一路失败 → 标记 degraded\n                     ▼\n        元数据过滤(下推到各路) ──▶ 去重(内容哈希)\n                     ▼\n              RRF / 加权融合 ──▶ 统一候选 C\n                     ▼\n          重排 (timeout_3, C 可动态缩小)\n                     ▼\n        top-k + 分数 + chunk_id + trace ──▶ 上下文构造\n```\n组件职责：扇出层负责并发与超时，融合层负责统一排序，重排层负责精度，trace 层记录每阶段耗时与降级。时序上，**过滤必须下推**到各路召回（否则无权限文档占用融合名额），**去重在重排之前**，**缓存键包含版本**。\n输出契约至少含 `chunk_id`、来源路、分数、`degraded` 与各阶段耗时，供[RAG 架构](course:rag-architecture)构造上下文、供[检索评估](course:retrieval-evaluation)做逐条归因。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "下面给出**端到端可运行的检索流水线**：离线构建双路索引，在线并发（此处顺序模拟）执行两路召回、RRF 融合、token 交互精排，并注入「语义通道超时」来验证降级路径。全标准库、确定性输出。\n\n```python\nimport math, zlib\nfrom collections import Counter, defaultdict\n\n# ---------- 离线：切分 + 双路索引 ----------\ndocs = [\n    \"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"账号凭据找回：无法登录时重新设置口令的操作步骤\",\n    \"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比\",\n    \"HNSW 索引的内存开销与查询延迟权衡\",\n    \"密码重置后仍无法登录：检查邮箱验证码是否过期\",\n    \"错误码 E503 表示网关超时，E502 表示上游无效响应\",\n]\nN, DIM = len(docs), 48\ndef toks(t):\n    s=\"\".join(c for c in t.lower() if not c.isspace())\n    return [s[i:i+2] for i in range(len(s)-1)]\ndef tv(t):\n    v=[0.0]*DIM; h=zlib.crc32(t.encode(\"utf8\"))\n    for j in range(3): v[(h>>(7*j))%DIM]+=1.0\n    n=math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\ndef dot(a,b): return sum(x*y for x,y in zip(a,b))\ndef embed(text):\n    v=[0.0]*DIM\n    for t,c in Counter(toks(text)).items():\n        w=tv(t); v=[v[i]+c*w[i] for i in range(DIM)]\n    n=math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\nV=[embed(d) for d in docs]\npost=defaultdict(dict); lengths=[]\nfor i,d in enumerate(docs):\n    tf=Counter(toks(d)); lengths.append(sum(tf.values()))\n    for t,f in tf.items(): post[t][i]=f\navgdl=sum(lengths)/N; K1,B=1.2,0.75\ndef bm25(q):\n    out=[0.0]*N\n    for t in set(toks(q)):\n        idf=math.log(1+(N-len(post.get(t,{}))+0.5)/(len(post.get(t,{}))+0.5))\n        for i,f in post.get(t,{}).items():\n            out[i]+=idf*f*(K1+1)/(f+K1*(1-B+B*lengths[i]/avgdl))\n    return out\ndef dense(q): return [dot(embed(q),v) for v in V]\ndef rank(s): return sorted(range(N), key=lambda i:-s[i])\n\n# ---------- 在线：编排流水线 ----------\ndef rrf(rankings, k=60):\n    s=defaultdict(float)\n    for rk in rankings:\n        for r,d in enumerate(rk,1): s[d]+=1.0/(k+r)\n    return [d for d,_ in sorted(s.items(), key=lambda x:-x[1])]\n\ndef pipeline(query, stages, timeout_ms=None, trace=False):\n    \"\"\"stages 为可用通道名集合；模拟某通道超时后的降级。\"\"\"\n    log=[]; used=list(stages)\n    if timeout_ms is not None and \"dense\" in used and timeout_ms < 20:\n        used.remove(\"dense\"); log.append(\"dense TIMEOUT -> degraded\")\n    rks=[]\n    for s in used:\n        rks.append(rank(bm25(query)) if s==\"bm25\" else rank(dense(query)))\n        log.append(f\"{s}: top3={rks[-1][:3]}\")\n    cand=rrf(rks)\n    # 重排：用 maxsim 式的 token 交互分数精排前 5\n    def refine(d):\n        Q=[tv(t) for t in toks(query)]; Dv=[tv(t) for t in toks(docs[d])]\n        return sum(max(dot(a,b) for b in Dv) for a in Q)/len(Q)\n    top=sorted(cand[:5], key=lambda d:-refine(d))\n    log.append(f\"rrf_candidates={cand[:5]}\")\n    log.append(f\"reranked_top3={top[:3]}\")\n    result={\"top\":top[:3],\"degraded\":\"dense\" not in used,\"stages\":used,\"log\":log}\n    if trace:\n        for line in log: print(\"  \",line)\n    return result\n\nprint(\"normal run:\")\nr1=pipeline(\"忘记密码 邮箱验证码\", [\"bm25\",\"dense\"], timeout_ms=100, trace=True)\nprint(\"  degraded =\", r1[\"degraded\"], \"top =\", r1[\"top\"])\nprint(\"timeout run:\")\nr2=pipeline(\"忘记密码 邮箱验证码\", [\"bm25\",\"dense\"], timeout_ms=10, trace=True)\nprint(\"  degraded =\", r2[\"degraded\"], \"stages =\", r2[\"stages\"])\nassert r1[\"degraded\"] is False and r2[\"degraded\"] is True\nassert r2[\"stages\"] == [\"bm25\"]\nprint(\"OK\")\n```\n\n预期结果：`normal run` 打印 `bm25: top3=[0, 4, 1]`、`dense: top3=[0, 4, 2]`、`rrf_candidates=[0, 4, 2, 1, 5]`、`reranked_top3=[0, 4, 2]`，`degraded = False`；`timeout run` 打印 `dense TIMEOUT -> degraded`，仅剩 `bm25` 一路，融合候选变成 `[0, 4, 1, 2, 3]`，最终 top-3 仍是 `[0, 4, 2]`，`degraded = True` 且 `stages = ['bm25']`，最后 `OK`。注意降级后**结果碰巧没变**，但候选路径已不同；生产环境必须把 `degraded` 写进日志与监控，否则这类质量退化是静默的。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**SLA 严格的在线问答**：把 C 设为动态值——正常 100，重排 P99 超阈值时自动降到 60 并打点；两路各设独立超时（如 50 ms），任一路超时仍返回另一路结果。关键是让「质量下降」成为可观测、可回滚的显式状态，而不是隐性兜底。\n**多租户知识库**：权限过滤下推到 BM25 与 ANN 两路，索引按租户分段；缓存键加入 tenant_id 与索引版本，避免跨租户串数据。降级时若唯一可用的一路恰好是该租户的小索引，应退化为段内暴力检索而非返回空。\n**离线批量评估与回归**：同一流水线应支持关闭缓存、固定候选数、输出完整 trace 的「评估模式」，以便在标注集上复现线上排序。这也是把流水线参数（k、C、权重、超时）纳入回归测试的前提。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 设计 | 优势 | 代价与边界 |\n|---|---|---|\n| 两路并发 | P99 取较慢一路 | 扇出与结果合并逻辑更复杂 |\n| 任一路降级 | 高可用，不因单组件失败而整体失败 | 结果质量下降且不易察觉，必须打点 |\n| 动态缩小 C | 直接压重排耗时 | 降低 recall@C 上界，需标注集验证 |\n| 查询级缓存 | 高频查询近乎零延迟 | 键需含模型/索引/过滤版本，易脏 |\n| 过滤下推 | 不浪费候选名额 | 各路都要支持相同过滤语义 |\n\n常见误用：把两路顺序执行；用 `try/except` 吞掉异常却不置降级标记；缓存键不含版本号；把过滤放在融合之后；只看总延迟不看每阶段耗时；让降级路径继续调用另一个不稳定组件造成级联失败。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[文档切分](course:chunking)决定流水线的输入单元与 `chunk_id` 契约，是 trace 能定位到具体证据的前提。\n[混合检索](course:hybrid-search)提供融合公式与权重，[重排模型](course:rerankers)提供精排与算力账本；本课的贡献是把它们的参数（C、k、超时、权重）放进一个可运维的状态机里统一调度。\n[RAG 架构](course:rag-architecture)消费流水线输出的 top-k 构造提示词，[检索评估](course:retrieval-evaluation)则用 trace 与标注集把质量问题归因到具体阶段。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：复现降级路径并理解参数如何进入延迟预算。\n**步骤**：\n1. 运行上面的流水线，比较 normal 与 timeout 两次的 `rrf_candidates` 与 `stages`。\n2. 把 `cand[:5]` 的截断改成 `cand[:3]`（缩小 C），观察重排后的 top-3 是否变化。\n3. 在融合前加入一个「只允许偶数 `chunk_id`」的过滤，观察返回条数是否不足 k。\n4. 给缓存键加入索引版本字段，思考模型升级后旧缓存为何必须失效。\n**预期观察**：降级后候选路径变化但结果可能巧合相同；缩小 C 会削掉重排可见的文档；过滤下推不足时出现返回条数缺口。\n**思考题**：(1) 为什么 `degraded` 必须写进监控指标而不能只写日志？提示：日志不易聚合，只有指标能触发告警并观察长期劣化趋势。(2) 若重排阶段超时，降级到「融合后未重排的 top-k」与「上一版缓存结果」哪个更合理？提示：前者保留新鲜度但精度低，后者可能版本错配，需结合缓存键与业务容忍度选择。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：两路召回为什么要并发，延迟预算怎么写？\n**考察点**：系统建模。**回答要点**：总延迟 = 编码 + max(两路) + 融合 + 重排 + 构造；并发使 P99 由较慢一路决定，顺序执行会翻倍；每阶段单独设超时与降级动作。\n\n### 问题二：语义通道超时了，流水线应该返回什么？\n**考察点**：降级设计。**回答要点**：用剩余一路结果继续融合并置 degraded 标记、打点告警；返回契约中带上降级状态与所用阶段；宁可返回质量略低但可解释的结果，也不要静默返回空或整体失败。\n\n### 问题三：过滤和去重分别应该放在哪一步，为什么？\n**考察点**：时序与成本。**回答要点**：过滤下推到各路召回，避免无权限文档占用融合与重排名额；去重放在重排之前，避免近重复消耗昂贵的交叉打分，同时保证返回条数。\n\n### 问题四：线上检索质量缓慢变差但所有组件健康检查正常，怎么定位？\n**考察点**：可观测性与分层归因。**回答要点**：用 trace 看每阶段耗时、每路返回条数、降级次数与融合权重；在固定评估集上重跑 recall@C、nDCG@k 与端到端指标，逐层二分定位是索引版本、候选数还是重排模型变化。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Retrieval-Augmented Generation for Large Language Models: A Survey*，用它的 Naive / Advanced / Modular RAG 分类理解「流水线」相对于单点算法的位置，重点看检索前处理与检索后处理两节；再读 Elasticsearch 的 *Reciprocal rank fusion* 文档，把融合层的参数与工程约束对上。\n接着读 *BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models*，学习用统一评测口径做参数回归，判断「缩小 C」「改权重」是否真的伤害质量；最后读 *Corrective Retrieval Augmented Generation*，看它如何对检索结果做质量判定与纠正动作，这是把降级与自检写进流水线状态机的研究思路（注意其效果依赖具体数据与判定器，属研究性方案，需在自己的标注集上验证）。阅读时把每个阶段的时间预算与降级动作列成一张表，与自己的实现逐项核对。"
+        }
+      ],
+      "related_courses": [
+        "chunking",
+        "hybrid-search",
+        "rerankers",
+        "rag-architecture",
+        "retrieval-evaluation"
+      ],
+      "references": [
+        {
+          "title": "Retrieval-Augmented Generation for Large Language Models: A Survey",
+          "url": "https://arxiv.org/abs/2312.10997",
+          "kind": "paper",
+          "note": "读 Naive/Advanced/Modular RAG 分类及检索前处理、检索后处理章节，定位流水线各阶段。"
+        },
+        {
+          "title": "Reciprocal rank fusion | Elasticsearch Reference",
+          "url": "https://www.elastic.co/guide/en/elasticsearch/reference/current/rrf.html",
+          "kind": "docs",
+          "note": "读融合层的参数、窗口大小与工程约束。"
+        },
+        {
+          "title": "BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models",
+          "url": "https://arxiv.org/abs/2104.08663",
+          "kind": "paper",
+          "note": "读统一评测口径，用于流水线参数回归与分层评估。"
+        },
+        {
+          "title": "Corrective Retrieval Augmented Generation",
+          "url": "https://arxiv.org/abs/2401.15884",
+          "kind": "paper",
+          "note": "读对检索结果做质量判定与纠正动作的设计，理解自检式流水线状态机。"
+        }
+      ]
+    },
+    {
+      "id": "rag-architecture",
+      "title": "RAG Architecture",
+      "title_zh": "RAG 架构",
+      "module_id": "rag",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 50,
+      "prerequisites": [
+        "retrieval-pipeline",
+        "context-window"
+      ],
+      "tags": [
+        "检索增强生成",
+        "上下文构造",
+        "引用溯源",
+        "忠实度",
+        "位置效应"
+      ],
+      "summary": "深入掌握 RAG 的概率形式与系统架构：建立上下文 token 账本，实现带引用校验的生成循环，理解位置效应与忠实度边界，并能分层定位幻觉来源。",
+      "learning_objectives": [
+        "写出 RAG 的生成概率形式并解释隐变量的含义",
+        "建立上下文窗口的完整 token 预算并按此推导最大证据数",
+        "实现检索、上下文构造、生成与引用校验的可运行循环",
+        "解释位置效应、证据冗余与「丢失在中间」的定量影响",
+        "区分检索失败、上下文构造失败与生成不忠实三类幻觉"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "RAG（Retrieval-Augmented Generation）把「从外部语料检索证据」与「用生成模型作答」组合成一个系统：先从索引里取回 top-k 个文档块，把它们与指令、问题一起构造成提示词，再让模型在**有证据条件**的情况下生成答案。区别于纯参数化模型，知识存放在可更新的索引里，答案可以附带出处。\n形式上，RAG 把检索到的文档 z 当作隐变量：\n\n```math\n\\begin{aligned} &RAG-Sequence: p(y|x) \\approx  \\sum _{z\\in top-k(x)} p_\\eta (z|x) \\cdot  p_\\theta (y|x, z) &RAG-Token:    p(y_t|x, y_prev) \\approx  \\sum _z p_\\eta (z|x) \\cdot  p_\\theta (y_t|x, z, y_prev) \\end{aligned}\n```\n其中 x 是查询，$p_\\eta$ 是检索器给出的文档分布，$p_\\theta$ 是生成模型，y_t 是第 t 个输出 token，y_prev 表示此前已生成的前缀。两者差别在于「整段答案共用一次检索结果」还是「每个 token 重新对文档加权」，这也是原始 RAG 论文的两种参数化。\n一个具体数字：窗口 W = 2048、系统指令与历史 P = 300、答案预留 A = 200、每块 S = 128 token，则最多可放 ⌊(2048−300−200)/128⌋ = 12 块。这个**token 账本**是 RAG 架构的第一约束：检索端想给更多证据，生成端却装不下。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "**参数化知识的三个硬限制**：知识被压缩进权重后无法按条更新（新政策、新版本文档）；无法给出可核查的出处；长尾事实在训练语料中出现次数少，模型倾向用高频模式「补全」出看似合理但错误的内容。微调能改行为，却不适合做高频、可按条追溯的知识注入。\n**上下文窗口不是替代品**：即便窗口足够长，把整份语料塞进去也带来成本、延迟与注意力稀释问题；[上下文窗口](course:context-window)课程给出的预算约束在此直接生效。检索的本质是**在有限的窗口里做证据选择**。\n**失败模式必须分层**：第一层是检索失败（正确文档未进 top-k，答案无论怎么生成都缺依据）；第二层是上下文构造失败（证据在提示词中间被忽略、被无关块挤掉、引用格式错乱）；第三层是生成不忠实（证据明明在提示词里，模型仍编造或混淆来源）。三者的修复手段完全不同：分别对应调检索、调排序与预算、调提示词与忠实度评估。\n此外，引用也不是万灵药：要求模型输出 `[d1]` 只能保证引用格式，**不能保证内容来自 d1**。工程上需要独立的忠实度/可验证性评估，且要提醒读者核对最新官方来源——模型版本、上下文长度与价格等易变信息都在快速变化。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "**上下文构造**是一个带约束的打包问题：\n\n```math\n\\begin{aligned} &k \\le  \\lfloor (W - P - A - F) / (S + O)\\rfloor &\\text{证据有效强度}\\approx  \\sum _{i=1}^{k} rel(d_i) \\cdot  w_pos(i) \\end{aligned}\n```\n其中 F 是引用格式、分隔符与对话历史的额外开销，O 是每块的来源标注开销，$\\operatorname{rel}(d_i)$ 是块 i 的相关性，$\\operatorname{w\\_pos}(i)$ 是位置权重（首尾高、中间低）。以 W = 2048、P = 300、A = 200、F = 100、S = 128、O = 8 为例，k ≤ ⌊1448/136⌋ = 10 块。忽略 F 与 O 会让实际提示词超长触发静默截断，答案尾部证据凭空消失。\n**位置效应**：实现中的 U 型建模给出 k = 6 时位置权重 [1.0, 0.68, 0.52, 0.52, 0.68, 1.0]，k = 12 时中间两条相关证据的有效强度仅 1.041、头尾为 1.835。工程含义是：把最强证据放在**开头或结尾**，或按相关性交替排布，而不是按检索分数单调排列后任由中等相关块堆在中间。\n**引用与忠实度**：设 C 为生成答案中可被引文支撑的断言比例，忠实度可近似为 C / 总断言数。它与检索指标正交——recall@k 高只说明证据在场，不代表模型用了它。因此评估要同时看检索层（recall@k、nDCG）、上下文层（证据覆盖率、位置分布）与生成层（忠实度、答案正确率）。\n**RAG 循环的边界**：单次「检索一次 → 生成一次」称为 Naive RAG；当问题需要多跳、需要判断证据是否足够、或需要纠错时，就要引入迭代与自检，这部分属于[高级 RAG](course:advanced-rag)的范畴。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "完整 RAG 循环的数据流与反馈点：\n\n```diagram\n离线: 语料 ──▶ 切分 ──▶ 编码 ──▶ 向量/倒排索引 (含 chunk_id, 版本)\n在线: 查询 ──▶ [检索流水线] ──▶ top-k 证据 (id, 分数, trace)\n                                      │\n                                      ▼\n        上下文构造: 预算检查 → 去重 → 位置排布 → 引用标注\n                                      │\n                                      ▼\n        提示词 = 指令 P + k×S + 问题 + 格式 F + 答案预留 A\n                                      │\n                                      ▼\n        生成模型 p_θ(y|x,z) ──▶ 答案 + 引用标签\n                                      │\n                    ┌─────────────────┴─────────────────┐\n                    ▼                                   ▼\n          引用格式校验(标签是否在证据集)        忠实度/答案评估\n                    │                                   │\n                    └──────────▶ 反馈到检索/排序/提示词调优\n```\n组件职责：索引层保证可更新与可溯源；流水线层提供带 trace 的证据；上下文构造层执行预算与位置策略；生成层产出答案；校验层独立于生成，负责发现不忠实。时序上，**预算检查必须在拼接提示词之前**，否则超长截断会静默丢证据。\n反馈回路是架构的关键：忠实度低而检索召回高，说明问题在上下文构造或提示词；召回低则是检索问题。[检索评估](course:retrieval-evaluation)提供这套分层归因的指标体系，[上下文工程](course:context-engineering)则从 Agent 视角讨论如何组织进入窗口的内容。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "第一段是**完整可运行的 RAG 循环**：检索 → 上下文预算 → 提示词构造 → 生成 → 引用校验。真实系统里生成步由 LLM 完成，这里用确定性的抽取式替身（明确标注），以便无需付费 API 就能复现并验证**上下文构造与引用链**是否正确。\n\n```python\nimport math, zlib, re\nfrom collections import Counter\n\n# ---------- 语料与检索 ----------\ndocs = [\n    {\"id\":\"d0\",\"text\":\"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据。验证码有效期为十分钟。\"},\n    {\"id\":\"d1\",\"text\":\"账号凭据找回：无法登录时重新设置口令，需先通过绑定的邮箱接收验证码。\"},\n    {\"id\":\"d2\",\"text\":\"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比。\"},\n    {\"id\":\"d3\",\"text\":\"HNSW 索引内存开销高但查询延迟低；IVF-PQ 压缩率高但需要训练码本。\"},\n]\nDIM=48\ndef toks(t):\n    s=\"\".join(c for c in t.lower() if not c.isspace())\n    return [s[i:i+2] for i in range(len(s)-1)]\ndef tv(t):\n    v=[0.0]*DIM; h=zlib.crc32(t.encode(\"utf8\"))\n    for j in range(3): v[(h>>(7*j))%DIM]+=1.0\n    n=math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\ndef dot(a,b): return sum(x*y for x,y in zip(a,b))\ndef embed(text):\n    v=[0.0]*DIM\n    for t,c in Counter(toks(text)).items():\n        w=tv(t); v=[v[i]+c*w[i] for i in range(DIM)]\n    n=math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\nV=[embed(d[\"text\"]) for d in docs]\ndef retrieve(q,k=3):\n    e=embed(q)\n    return [docs[i] for i in sorted(range(len(docs)), key=lambda i:-dot(e,V[i]))[:k]]\n\n# ---------- 上下文预算 ----------\nW,P,A,S = 2048, 300, 200, 128     # 窗口/指令/答案预留/每块 token 近似\ndef approx_tokens(s): return len(s)   # 中文按 1 字 ≈ 1 token 量级粗略近似\ndef build_prompt(q, ev, max_slots=None):\n    slots=max_slots or (W-P-A)//S\n    used=ev[:slots]\n    body=\"\\n\".join(f\"[{d['id']}] {d['text']}\" for d in used)\n    prompt=f\"指令：仅依据下列证据回答问题，并标注来源。\\n{body}\\n问题：{q}\\n回答：\"\n    return prompt, used, slots\n\n# ---------- 确定性抽取式\"生成\"替身 ----------\ndef generate(prompt, used):\n    \"\"\"真实系统用 LLM；此处用可复现的抽取策略，验证引用链与证据覆盖。\"\"\"\n    ids=[d[\"id\"] for d in used]\n    # 选择含查询关键词最多的证据句\n    kws=set(re.findall(r\"[\\u4e00-\\u9fff]{2}\", prompt.split(\"问题：\")[-1]))\n    best=max(used, key=lambda d: sum(1 for w in kws if w in d[\"text\"]))\n    return best[\"text\"], best[\"id\"], ids\n\ndef check_citation(ans_id, ids): return ans_id in ids\n\nq=\"忘记登录凭据怎么办\"\nev=retrieve(q,k=3)\nprompt,used,slots=build_prompt(q,ev)\nprint(\"k_max_slots =\", slots, \"approx_prompt_tokens =\", approx_tokens(prompt))\nprint(\"evidence =\", [d[\"id\"] for d in used])\nans,ans_id,ids=generate(prompt,used)\nprint(\"answer =\", ans[:38])\nprint(\"citation =\", ans_id, \"valid =\", check_citation(ans_id,ids))\nprint(\"unused_window =\", W-P-A-approx_tokens(prompt))\nassert check_citation(ans_id,ids) and slots>=3\nprint(\"OK\")\n```\n\n预期结果：`k_max_slots = 12`（由 (2048−300−200)/128 得）、`approx_prompt_tokens = 158`、`evidence = ['d1', 'd2', 'd3']`；抽取式生成选中 $d1$（账号凭据找回），`citation = d1 valid = True`，`unused_window = 1390`，最后 `OK`。注意两件事：召回的 3 条里只有 1 条真正支撑答案，另外 2 条是预算浪费；引用校验只保证「引用指向了给过的证据」，**不保证答案忠实于证据**——后者需要独立的忠实度评估。\n\n第二段是**上下文预算与位置效应的可复现计算脚本**，用 U 型位置权重对 *Lost in the Middle* 报告的定性现象做示意建模，不是真实 LLM 实验：\n\n```python\n# 位置效应与上下文预算的**模型化模拟**（非真实 LLM 实验）：\n# 用 U 型位置权重近似 Lost in the Middle 报告的定性现象，扫描 k 与证据位置。\nimport math\n\nW, P, A, S = 2048, 300, 200, 128\nK_MAX = (W - P - A) // S\n\ndef pos_weight(i, k):\n    \"\"\"U 型：首尾位置权重 1.0，正中间 0.5；仅作示意建模。\"\"\"\n    if k <= 1: return 1.0\n    t = i / (k - 1)\n    return 0.5 + 0.5 * (1 - 4 * t * (1 - t))\n\ndef weighted_strength(k, positions):\n    \"\"\"positions: 相关证据所在的下标；返回被位置权重折扣后的有效证据强度。\"\"\"\n    return sum(pos_weight(i, k) for i in positions)\n\nprint(\"K_MAX =\", K_MAX)\nprint(\"k  head(0,1)  middle  tail(k-2,k-1)  prompt_tokens≈\")\nfor k in (3, 6, 12):\n    head = round(weighted_strength(k, [0, 1]), 3)\n    mid = round(weighted_strength(k, [k//2, min(k//2+1, k-1)]), 3)\n    tail = round(weighted_strength(k, [k-2, k-1]), 3)\n    print(f\"{k:2d}   {head:6.3f}    {mid:6.3f}    {tail:6.3f}       {P + k*S + A}\")\nprint(\"position weights k=6:\", [round(pos_weight(i,6),2) for i in range(6)])\nassert K_MAX == 12 and pos_weight(0,6) > pos_weight(3,6)\nprint(\"OK\")\n```\n\n预期结果：$K_MAX = 12$；表中 k=3 时头/中/尾强度都是 1.500，k=6 时头尾 1.680、中间 1.200，k=12 时头尾 1.835、中间仅 1.041；`position weights k=6: [1.0, 0.68, 0.52, 0.52, 0.68, 1.0]`；prompt token 近似从 884 涨到 2036，几乎吃满 W=2048，最后 `OK`。结论是**增大 k 并非免费**：它既抬高位置效应造成的中间证据损失，又挤占答案预留与对话历史。\n\n> **研究状态：** 上下文位置效应的强度依赖具体模型、上下文长度与任务形式，文献报告的是特定设置下的实证结果；上面的 U 型函数是教学用的示意建模，不代表任何模型的真实注意力分布，工程结论必须在自有数据与模型上复测。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**内部知识助手（强溯源要求）**：每块附稳定 `[doc_id]` 标签，提示词要求「每个结论后标注来源」，返回前做引用格式校验，再用抽样的人工或模型评估做忠实度检查。配置上把最强证据放首尾，k 取 6–10 而非顶满 12，给答案预留与对话历史留余量。\n**长文档问答（多证据）**：把预算从「更多块」转向「父子块」——检索用小块、返回时补大块，并用位置交替排布避免相关证据集中中段。若 k 增大后正确率不升反降，优先怀疑位置效应与冗余，而不是继续加候选。\n**时效性强的场景（政策、版本说明）**：把版本与生效日期写进元数据并下推过滤，答案中要求显式引用版本；生成端明确提示「证据不足时回答不知道」。注意模型版本、上下文长度、价格等信息变化快，应给数量级与可核对的公开资料，并提醒读者核对最新官方来源，不要硬编码精确数值。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方面 | 优势 | 代价与边界 |\n|---|---|---|\n| 知识更新 | 改索引即可，无需重训模型 | 索引与嵌入版本需一致，重编码有成本 |\n| 可溯源 | 可返回 chunk_id 与出处 | 引用格式正确 ≠ 内容忠实 |\n| 长尾事实 | 外部证据缓解参数化记忆不足 | 检索召回升不上去时生成端无法补救 |\n| 上下文 | 证据选择降低窗口浪费 | 位置效应与冗余使「更多块」收益递减 |\n| 系统复杂度 | 组件可独立评估与替换 | 链路长，幻觉需分层归因 |\n\n常见误用：把 RAG 当作「消除幻觉」的保证；用 recall@k 代替答案正确率评估；提示词拼接后才检查长度；引用只校验格式不校验忠实度；把检索分数直接写进答案当置信度；忽略索引版本与文档生效日期导致引用过时内容。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[检索流水线](course:retrieval-pipeline)提供带 trace 的 top-k 证据，是 RAG 的上游；本课不重复融合与降级细节，只消费其输出契约。\n[上下文窗口](course:context-window)设定 W 与预算不等式，[上下文工程](course:context-engineering)进一步讨论如何组织、压缩与排布进入窗口的内容，二者共同支撑本课的证据打包策略。\n[高级 RAG](course:advanced-rag)在单次循环之上加入查询改写、迭代检索与自检；[检索评估](course:retrieval-evaluation)给出 recall@k、nDCG 与分层归因方法，用来判断幻觉究竟出在哪一层。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：跑通完整循环，量化预算、位置与引用校验能解决和不能解决的问题。\n**步骤**：\n1. 运行第一段代码，记录 `k_max_slots`、$\\mathrm{evidence}$、`citation` 与 `unused_window`。\n2. 把 $S$ 改成 512 重跑，观察 k_max_slots 与提示词长度变化。\n3. 运行第二段代码，比较 k=3/6/12 时中间位置的有效证据强度与 prompt token 近似值。\n4. 在生成替身里故意返回一个不在 `ids` 中的 id，观察 `check_citation` 是否拒绝；再让答案文本与 $d1$ 内容矛盾但引用合法，思考这是哪一类失败。\n**预期观察**：S 变大使可放块数骤降；k 增大时中间证据强度下降而 token 逼近上限；引用校验能抓格式错误却抓不到内容不忠实。\n**思考题**：(1) 为什么引用格式校验与忠实度评估必须分开？提示：前者是集合成员判断，后者需要判断答案断言是否被证据蕴含。(2) 若 recall@10 达到 1.0 但答案正确率只有 0.6，你会先改哪一层？提示：先看上下文构造（位置、冗余、预算），再看生成提示词，最后才考虑换模型。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：写出 RAG 的概率形式，并说明 RAG-Sequence 与 RAG-Token 的区别。\n**考察点**：第一性原理。**回答要点**：p(y|x) ≈ Σ_z p_η(z|x)·p_θ(y|x,z)；Sequence 对整个答案共用一次检索分布，Token 在每个输出 token 上重新对文档加权，后者更灵活但计算更重。\n\n### 问题二：给定 W、P、A、S、F，最多能放几块证据？还有哪些隐藏开销？\n**考察点**：预算建模。**回答要点**：k ≤ ⌊(W−P−A−F)/(S+O)⌋；隐藏开销包括来源标注、分隔符、对话历史、引用格式、特殊 token 与分词器差异，忽略它们会造成静默截断。\n\n### 问题三：答案有引用但仍出现事实错误，如何分层定位？\n**考察点**：归因能力。**回答要点**：先确认引用指向的证据是否真的支撑断言（忠实度）；若无，检查证据是否进入提示词且位置合理（上下文层）；再确认检索是否召回了正确文档（检索层）；最后才考虑生成模型能力。\n\n### 问题四：为什么增大 top-k 有时反而降低答案正确率？\n**考察点**：位置效应与冗余。**回答要点**：无关块挤占窗口、相关证据落在中间被忽略、近重复造成冗余、答案预留被吃掉；应结合位置排布与标注集上的端到端指标决定 k，而不是默认越大越好。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*，重点看 RAG-Sequence / RAG-Token 两种参数化、检索器与生成器的联合训练，以及「参数化记忆 + 非参数化记忆」的框架，这是本课公式的来源；再读 *REALM: Retrieval-Augmented Language Model Pre-Training*，理解把检索嵌入预训练阶段更早的做法。\n接着读 *Lost in the Middle: How Language Models Use Long Contexts*，核对位置效应的原始实验设置与证据边界（它依赖特定模型与任务，不能直接当成普遍常数）；再读 *Benchmarking Large Language Models in Retrieval-Augmented Generation*，看它如何把「检索噪声鲁棒性、拒答、信息整合」拆成可测维度，对应本课的三层失败模式。然后读 *Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection*，了解用反思令牌控制检索与自检的思路。最后用 *Retrieval-Augmented Generation for Large Language Models: A Survey* 把 Naive / Advanced / Modular RAG 的分类与自己的实现逐项对照。阅读时始终带着那张 token 账本：W、P、A、S、k。"
+        }
+      ],
+      "related_courses": [
+        "retrieval-pipeline",
+        "context-window",
+        "advanced-rag",
+        "retrieval-evaluation",
+        "context-engineering"
+      ],
+      "references": [
+        {
+          "title": "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks",
+          "url": "https://arxiv.org/abs/2005.11401",
+          "kind": "paper",
+          "note": "读 RAG-Sequence / RAG-Token 参数化与参数化、非参数化记忆框架。"
+        },
+        {
+          "title": "REALM: Retrieval-Augmented Language Model Pre-Training",
+          "url": "https://arxiv.org/abs/2002.08909",
+          "kind": "paper",
+          "note": "读预训练阶段引入检索器的做法，对比推理期 RAG。"
+        },
+        {
+          "title": "Lost in the Middle: How Language Models Use Long Contexts",
+          "url": "https://arxiv.org/abs/2307.03172",
+          "kind": "paper",
+          "note": "读位置效应的原始实验设置与证据边界，核对本课 U 型建模的适用限制。"
+        },
+        {
+          "title": "Benchmarking Large Language Models in Retrieval-Augmented Generation",
+          "url": "https://arxiv.org/abs/2309.01431",
+          "kind": "paper",
+          "note": "读噪声鲁棒性、拒答与信息整合等 RAG 能力维度，对应三层失败模式。"
+        },
+        {
+          "title": "Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection",
+          "url": "https://arxiv.org/abs/2310.11511",
+          "kind": "paper",
+          "note": "读反思令牌与按需检索的自我批评机制。"
+        },
+        {
+          "title": "Retrieval-Augmented Generation for Large Language Models: A Survey",
+          "url": "https://arxiv.org/abs/2312.10997",
+          "kind": "paper",
+          "note": "读 Naive/Advanced/Modular RAG 分类，定位本课在完整体系中的位置。"
+        }
+      ]
+    },
+    {
+      "id": "advanced-rag",
+      "title": "Advanced RAG",
+      "title_zh": "高级 RAG",
+      "module_id": "rag",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 45,
+      "prerequisites": [
+        "rag-architecture"
+      ],
+      "tags": [
+        "查询改写",
+        "HyDE",
+        "迭代检索",
+        "自我反思",
+        "纠正式 RAG"
+      ],
+      "summary": "深入掌握高级 RAG 的检索前处理、迭代循环与自检机制，实现带停止条件的多轮检索，并能量化阈值与轮数对成本—质量的影响。",
+      "learning_objectives": [
+        "区分检索前处理、检索中与检索后处理的高级 RAG 方法",
+        "实现带置信度与无新证据双停止条件的多轮检索循环",
+        "推导查询改写、HyDE 与多跳分解各自的适用条件",
+        "用成本—质量消融选择阈值与轮数上限",
+        "识别改写漂移、空转与判定器误差等失败模式并标注证据边界"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "高级 RAG 是对[RAG 架构](course:rag-architecture)中「检索一次 → 生成一次」的 Naive RAG 的系统性扩展，按介入位置可分三类：**检索前处理**（查询改写、查询分解、HyDE、元数据预过滤）、**检索中/迭代**（多轮检索、按需检索、主动检索）、**检索后与生成自检**（相关性判定、纠正式动作、自我反思与引用核查）。\n一个具体数字：一次 Naive RAG 只需 1 次查询编码与 1 次生成；而 3 轮迭代检索若每轮改写后重新编码、每轮取 4 条候选，会产生 3 次查询编码、约 3×(2+4+6)=36 次候选比对（见消融脚本的 `calls` 列），外加若干次判定器调用。收益是证据覆盖率从 0.667 提升到 1.0，代价是检索调用数从 2 涨到 12——**6 倍成本换 1.5 倍覆盖率**，这个账本必须显式计算。\n高级 RAG 不是「更多技巧的堆叠」，而是把「要不要再检索、检索什么、证据够不够」变成可判定、可停止、可评估的循环。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "**查询与文档的表述错配**：用户问「忘记登录凭据怎么办」，文档写「密码重置流程」。查询改写与 HyDE 通过在检索前改变查询侧表示来缓解——HyDE 让模型先生成一个「假想答案文档」，再用它的向量去检索，把「查询→文档」的不对称变成「文档→文档」的对称匹配。\n**多跳与组合问题**：「A 公司的产品使用的数据库版本是哪个」需要先后找到「A 公司的产品」与「该产品技术栈」两条证据，单次 top-k 往往只命中其中一跳。查询分解把它们拆成可独立检索的子问题，再合并证据。\n**证据不足与噪声**：Naive RAG 无论检索质量如何都会生成答案。主动检索与纠正式方法引入「是否继续检索」「证据是否可用」的判定，在证据薄弱时改写、扩大检索面或拒答。\n**失败模式也很典型**：改写漂移（新查询偏离原意，越搜越远）、空转（改写后无新证据仍继续迭代）、判定器误差（相关性判定器把好证据判为不可用）、成本失控（轮数与候选数相乘）、多跳证据冲突却无仲裁。实现中的 `fresh = 0` 与 `max_rounds` 两个停止分支正是为了约束前两类。\n\n> **研究状态：** 上述方法（HyDE、Self-RAG、CRAG、FLARE、RAPTOR 等）多在各自论文的数据集与模型上报告提升，效果依赖基础模型能力、判定器质量与领域分布；跨数据集的可迁移性、成本收益边界以及「何时应停止检索」仍是有争议的研究问题，不能把论文结论当作普适定论，必须在自有标注集上复测。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "把迭代检索写成一个**带停止条件的状态更新**：\n\n```math\n\\begin{aligned} &E_0 = \\varnothing  ,  q_1 = x &E_t = E_{t-1} \\cup  retrieve(q_t, k_t) ,  c_t = conf(E_t) &q_{t+1} = rewrite(q_t, E_t) &stop \\iff  c_t \\ge  \\tau   \\lor   |E_t \\setminus E_{t-1}| = 0  \\lor   t = T_max \\end{aligned}\n```\n其中 $E_t$ 是第 t 轮累积的证据集，$q_t$ 是该轮查询，$k_t$ 是检索面（实现里随轮次 2r 扩大），$c_t$ 是置信度，τ 是停止阈值，$T_max$ 是轮数上限，$\\operatorname{rewrite}$ 是改写函数。第二个停止项「无新证据」至关重要：没有它，改写漂移会让循环在 $T_max$ 内持续消耗预算却不增加信息。\n实现里的置信度是示意函数 $c = \\operatorname{min}(1, 0.6\\cdot top_score + 0.14\\cdot |E|)$：轮 1 得 0.621，轮 2 因新增 2 条证据升到 0.901。真实系统可用重排分数分布、专门的判定器或反思令牌来估计，但**任何置信度都必须与停止阈值在同一标注集上校准**，否则 τ 只是个没有语义的旋钮。\n**查询改写族**的差异值得分清：$\\operatorname{rewrite}$ 类（利用已得证据扩充查询）低成本但需要已有反馈；**HyDE** 用生成模型产出假想文档再做向量检索，属于零样本构造，无需标注对，但多一次生成且假想文档可能引入事实偏差；**查询分解**把多跳问题拆成子查询，属于任务层规划，需要判断何时拆分以及何时合并。三者的共同代价是**检索次数增加**，共同风险是**偏离原查询意图**。\n**自检与纠正**：Self-RAG 用反思令牌决定是否检索、证据是否相关、答案是否受支持；CRAG 用检索结果质量判定触发「纠正」动作（如改写、扩展检索或拒答）；FLARE 在生成过程中遇到低置信 token 时主动触发下一轮检索。它们把检索从「一次性前置步骤」变成「生成循环中的可调用动作」，与[智能体循环](course:agent-loop)在结构上同构。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "迭代检索循环的状态图：\n\n```diagram\n查询 x ──▶ [检索前处理: 改写 / 分解 / HyDE / 预过滤]\n                          │\n                          ▼\n                  retrieve(q_t, k_t) ──▶ 候选\n                          │\n                          ▼\n        证据累积 E_t + 去重 ──▶ 置信度 c_t / 相关性判定\n                          │\n        ┌─────────────────┼──────────────────┐\n        ▼                 ▼                  ▼\n   c_t ≥ τ          无新证据            t = T_max\n        │                 │                  │\n        └────────┬────────┴──────────────────┘\n                 ▼\n      [检索后处理: 重排 / 压缩 / 引用核查]\n                 ▼\n      上下文构造 ──▶ 生成 ──▶ 自检(忠实度/支持度)\n                 │              │\n                 └── 不达标 ────┴──▶ rewrite → 回到 retrieve\n```\n组件职责：检索前处理改变查询侧表示，循环体负责累积与停止判定，检索后处理负责精排与压缩，生成自检提供最后一环反馈。时序上，**去重与置信度判定必须在改写之前**，否则会把重复证据当成「置信度提升」而提前停止，或把同一批文档反复送入循环。\n所有循环分支都要写入 trace：每轮的查询、命中 id、$c_t$、新增证据数与停止原因。没有这些字段，就无法区分「因证据充分而停」与「因预算耗尽而停」，而二者的质量含义完全不同。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "第一段实现**可运行的多轮检索循环**：检索 → 置信度判定 → 查询改写 → 再检索，带明确的停止条件与失败分支。查询改写用「从已得证据中取高频词项扩充原查询」的可复现近似，不依赖任何付费 API 或生成模型。\n\n```python\nimport math, zlib\nfrom collections import Counter\n\ndocs = [\n    \"密码重置流程：在登录页点击忘记密码，通过邮箱验证码设置新凭据\",\n    \"验证码有效期为十分钟，超时后需重新申请并重新验证邮箱\",\n    \"账号凭据找回：无法登录时重新设置口令，需先通过绑定邮箱接收验证码\",\n    \"KV 缓存显存估算：与层数、头数、序列长度和批量大小成正比\",\n    \"邮箱验证码服务在网关超时时返回错误码 E503，可重试三次\",\n]\nN, DIM = len(docs), 64\ndef toks(t):\n    s=\"\".join(c for c in t.lower() if not c.isspace())\n    return [s[i:i+2] for i in range(len(s)-1)]\ndef tv(t):\n    v=[0.0]*DIM; h=zlib.crc32(t.encode(\"utf8\"))\n    for j in range(3): v[(h>>(7*j))%DIM]+=1.0\n    n=math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\ndef dot(a,b): return sum(x*y for x,y in zip(a,b))\ndef embed(text):\n    v=[0.0]*DIM\n    for t,c in Counter(toks(text)).items():\n        w=tv(t); v=[v[i]+c*w[i] for i in range(DIM)]\n    n=math.sqrt(sum(x*x for x in v)) or 1.0\n    return [x/n for x in v]\nV=[embed(d) for d in docs]\n\ndef retrieve(q, k=2):\n    e=embed(q)\n    order=sorted(range(N), key=lambda i:-dot(e,V[i]))[:k]\n    return [(i, dot(e,V[i])) for i in order]\n\ndef rewrite(q, evidence):\n    \"\"\"从已得证据中取高频词项扩充原查询（可复现的查询改写近似）。\"\"\"\n    cnt=Counter()\n    for i,_ in evidence: cnt.update(toks(docs[i]))\n    extra=[t for t,_ in cnt.most_common(6) if t not in toks(q)]\n    return q + \" \" + \" \".join(extra[:3])\n\ndef confidence(evidence):\n    \"\"\"示意置信度：top1 分数 + 证据覆盖增益，截断到 [0,1]。\"\"\"\n    if not evidence: return 0.0\n    top=max(s for _,s in evidence)\n    return min(1.0, 0.6*top + 0.14*len(evidence))\n\ndef iterative_rag(q, max_rounds=3, threshold=0.75):\n    seen=set(); evidence=[]; trace=[]\n    cur=q\n    for r in range(1, max_rounds+1):\n        hits=retrieve(cur, k=2*r)      # 每轮扩大检索面，模拟逐步放宽召回\n        fresh=[(i,s) for i,s in hits if i not in seen]\n        for i,s in fresh: seen.add(i); evidence.append((i,s))\n        c=confidence(evidence)\n        trace.append((r, cur[:30], [i for i,_ in hits], round(c,3), len(fresh)))\n        if c >= threshold or not fresh:\n            break                      # 置信度达标 或 无新证据 → 停止\n        cur=rewrite(cur, evidence)     # 查询改写进入下一轮\n    return evidence, trace\n\nq=\"忘记登录凭据怎么办\"\nev,tr=iterative_rag(q)\nprint(\"round query                            hits       conf  fresh\")\nfor r,qq,hits,c,f in tr:\n    print(f\"  {r}   {qq:32s} {str(hits):10s} {c:5.3f}  {f}\")\nprint(\"total_evidence =\", len(ev), \"rounds =\", len(tr))\nprint(\"final_confidence =\", round(confidence(ev),3))\nassert len(tr) >= 1 and len(ev) >= 2\nprint(\"OK\")\n```\n\n预期结果：轮 1 查询「忘记登录凭据怎么办」命中 `[0, 2]`，$\\mathrm{conf} = 0.621$ 低于阈值 0.75 于是继续；轮 2 改写为「忘记登录凭据怎么办 密码 通过 邮箱」并把检索面从 2 扩到 4，命中 `[0, 2, 4, 3]`，新增 2 条证据，$\\mathrm{conf} = 0.901$ 达标停止；打印 `total_evidence = 4 rounds = 2`、`final_confidence = 0.901` 与 `OK`。停止条件有两个：置信度达标，或 `fresh = 0`（改写后无新证据，防止空转）。\n\n第二段是**停止阈值与轮数上限的成本—质量消融**：\n\n```python\n# 成本—质量消融：把上一步各轮的观测固化为评估数据，扫描停止阈值与轮数上限。\n# 每次 retrieve 的候选条数即该轮检索成本；coverage 用标注相关文档数近似。\nROUNDS = [\n    {\"r\":1, \"conf\":0.621, \"fresh\":2, \"hits\":2},\n    {\"r\":2, \"conf\":0.901, \"fresh\":2, \"hits\":4},\n    {\"r\":3, \"conf\":0.930, \"fresh\":1, \"hits\":6},\n]\nREL = 3   # 标注的相关文档总数（本例中为 3）\n\ndef simulate(max_rounds, threshold):\n    cost = evidence = 0; conf = 0.0; used = 0; reason = \"confidence\"\n    for s in ROUNDS[:max_rounds]:\n        used += 1; cost += s[\"hits\"]; evidence += s[\"fresh\"]; conf = s[\"conf\"]\n        if conf >= threshold: break\n        if s[\"fresh\"] == 0: reason = \"no_new_evidence\"; break\n    else:\n        reason = \"max_rounds\"\n    return {\"used\":used, \"calls\":cost, \"evidence\":evidence,\n            \"conf\":round(conf,3), \"coverage\":round(min(evidence,REL)/REL,3),\n            \"reason\":reason}\n\nprint(\"threshold sweep (max_rounds=3):\")\nfor th in (0.60, 0.75, 0.95):\n    print(f\"  th={th:.2f} -> {simulate(3, th)}\")\nprint(\"max_rounds sweep (threshold=0.95):\")\nfor mr in (1, 2, 3):\n    print(f\"  max_rounds={mr} -> {simulate(mr, 0.95)}\")\nassert simulate(3,0.75)[\"used\"] == 2\nassert simulate(1,0.95)[\"reason\"] == \"max_rounds\"\nprint(\"OK\")\n```\n\n预期结果：`th=0.60` 只用 1 轮、2 次检索调用、覆盖率 0.667；`th=0.75` 用 2 轮、6 次调用、覆盖率 1.0；`th=0.95` 用满 3 轮、12 次调用、覆盖率仍为 1.0 且 `reason = max_rounds`——阈值不可达导致**成本翻倍而零收益**。`max_rounds` 扫描进一步显示，把上限压到 1 会使覆盖率掉回 0.667。结论是：迭代检索的收益完全由「停止条件」决定，阈值与轮数必须在标注集上联合扫描，而不是拍一个高置信度就上线。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**多跳技术问答**：先做查询分解，把「X 产品的 Y 配置在哪定义」拆成两个子查询，分别检索后合并证据。配置 $T_max = 3$、τ 在标注集上扫描，并强制「无新证据即停」；注意合并时要做来源仲裁，避免两条冲突文档被并列塞进提示词。\n**零样本文档检索（无标注对）**：用 HyDE 思路先让模型生成假想文档再做向量检索，适合冷启动。代价是每查询多一次生成，且假想文档中的编造细节可能把检索带偏；工程上应保留原始查询作为一路兜底，与假想文档结果做秩融合，而不是完全替换。\n**高噪声语料（客服日志、论坛）**：采用纠正式流程——先判定检索结果质量，低于阈值则改写并扩大 $k_t$，仍不足则拒答。关键是判定器自身的误差要用一小份人工标注校准，否则「纠正」会把好证据反复丢弃；这类判定器的可靠性属研究性依赖，需在自己的数据上验证。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方法 | 优势 | 代价与边界 |\n|---|---|---|\n| 查询改写 | 低成本，利用已有反馈 | 改写漂移，可能越搜越远 |\n| HyDE | 零样本、无需标注对 | 多一次生成，假想文档易引入偏差 |\n| 查询分解 | 支持多跳与组合问题 | 需判断拆分与合并，子查询误差会累积 |\n| 迭代检索 | 提升证据覆盖率 | 调用数随轮数×候选数增长，延迟显著 |\n| 自检/纠正式 | 可在证据不足时拒答 | 判定器误差是新故障源，需单独校准 |\n| 层次化索引(RAPTOR) | 支持跨段落的全局问题 | 构建需聚类与摘要，索引更新成本高 |\n\n常见误用：把 τ 设到 0.95 让循环必然跑满轮数（消融里 12 次调用却零收益）；只设轮数上限不设「无新证据」停止；用生成模型做改写却不保留原查询兜底；忽略判定器自身的假阴性；只报端到端正确率不报检索调用数与拒答率。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[RAG 架构](course:rag-architecture)给出单次循环的概率形式与 token 预算，本课在其上加入「是否再检索」的状态机；预算约束依旧成立，迭代只是让证据集 E 在生成前可变。\n[智能体循环](course:agent-loop)在结构上与迭代检索同构：观察—决策—行动—反馈，检索在这里就是一个可调用的工具；[检索流水线](course:retrieval-pipeline)则提供每一轮实际执行时的并发、超时与降级。\n[GraphRAG](course:graph-rag)是另一种应对全局与多跳问题的思路（用图结构与社区摘要替代查询分解），[检索评估](course:retrieval-evaluation)提供覆盖率、nDCG 与分层归因，用来判断迭代是否真的带来净收益。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：跑通迭代循环并亲手做出「阈值过高即成本空转」的证据。\n**步骤**：\n1. 运行第一段代码，记录两轮的 $\\mathrm{conf}$、`fresh` 与 $total_evidence$。\n2. 把 $\\operatorname{rewrite}$ 改成追加无关词项，观察 `fresh = 0` 时是否按「无新证据」停止（改写漂移的兜底）。\n3. 运行消融脚本，比较 τ = 0.60 / 0.75 / 0.95 的 `calls`、$\\operatorname{coverage}$ 与 `reason`。\n4. 把 `max_rounds` 改为 1，观察覆盖率变化，并思考这与 $k_t$ 扩大能否互相替代。\n**预期观察**：阈值过高时覆盖率不变而调用数翻倍；无新证据分支能提前终止空转；只放大单轮 $k_t$ 有时比多轮改写更省，但会引入更多噪声，需在标注集上比较。\n**思考题**：(1) 为什么置信度与停止阈值必须在同一标注集上联合校准？提示：$\\mathrm{conf}$ 是相对量，脱离校准的 τ 不对应任何实际正确率。(2) 若判定器把相关证据误判为不可用，循环会怎样？提示：反复改写并扩大检索面，成本上升且可能引入噪声，应监控「纠正次数」与最终拒答率并单独评估判定器。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：HyDE 为什么有效，主要风险是什么？\n**考察点**：表示不对称与偏差。**回答要点**：把查询编码换成「假想答案文档」编码，使检索变成文档—文档相似匹配，零样本可用；风险是假想文档含编造细节导致检索漂移，且多一次生成开销，通常保留原查询做兜底与融合。\n\n### 问题二：迭代检索的停止条件该怎么设计？\n**考察点**：状态机与成本控制。**回答要点**：至少三条——置信度达阈值、无新证据、轮数上限；外加总延迟/调用数预算。置信度与阈值需在同一标注集上校准，且 trace 要记录实际停止原因。\n\n### 问题三：高级 RAG 上线后延迟翻倍但正确率没变，怎么排查？\n**考察点**：分层归因。**回答要点**：看 trace 里每轮的 fresh 与停止原因，若多为 max_rounds 且 fresh 递减说明空转；比较各轮带来的覆盖率增量与调用成本；检查判定器假阴性；最后用检索评估的分层指标确认瓶颈是否其实在首轮召回。\n\n### 问题四：查询分解与 GraphRAG 都处理多跳问题，区别在哪？\n**考察点**：方案选型。**回答要点**：分解在查询侧做规划、复用原有索引；GraphRAG 在索引侧构建实体图与社区摘要，擅长全局摘要型问题但构建与更新成本高。前者轻、后者重，取决于问题是「找特定链路」还是「跨全库归纳」。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *Precise Zero-Shot Dense Retrieval without Relevance Labels*（HyDE），看它如何在无标注对的情况下构造假想文档并做对比实验，同时注意其失败案例；再读 *Active Retrieval Augmented Generation*（FLARE），重点是「生成中何时主动触发检索」的判据，与实现里的停止条件互为镜像。\n接着读 *Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection* 与 *Corrective Retrieval Augmented Generation*，比较「反思令牌」与「独立判定器 + 纠正动作」两种自检路线，留意各自对判定器/训练数据的依赖。然后读 *RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval*，理解从索引侧而非查询侧处理全局问题的思路。最后用 *Retrieval-Augmented Generation for Large Language Models: A Survey* 的 Advanced RAG 分类把这些方法归位。阅读时对照消融脚本自问：这篇论文的收益是在什么 τ、多少轮、多少检索调用下取得的。"
+        }
+      ],
+      "related_courses": [
+        "rag-architecture",
+        "graph-rag",
+        "retrieval-pipeline",
+        "agent-loop",
+        "retrieval-evaluation"
+      ],
+      "references": [
+        {
+          "title": "Precise Zero-Shot Dense Retrieval without Relevance Labels",
+          "url": "https://arxiv.org/abs/2212.10496",
+          "kind": "paper",
+          "note": "读 HyDE 的假想文档构造与零样本检索实验，以及其偏差来源。"
+        },
+        {
+          "title": "Active Retrieval Augmented Generation",
+          "url": "https://arxiv.org/abs/2305.06983",
+          "kind": "paper",
+          "note": "读生成过程中主动触发检索的判据，对应迭代停止条件。"
+        },
+        {
+          "title": "Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection",
+          "url": "https://arxiv.org/abs/2310.11511",
+          "kind": "paper",
+          "note": "读反思令牌控制的按需检索与自我批评机制。"
+        },
+        {
+          "title": "Corrective Retrieval Augmented Generation",
+          "url": "https://arxiv.org/abs/2401.15884",
+          "kind": "paper",
+          "note": "读检索质量判定与纠正动作的设计，注意判定器误差这一新故障源。"
+        },
+        {
+          "title": "RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval",
+          "url": "https://arxiv.org/abs/2401.18059",
+          "kind": "paper",
+          "note": "读从索引侧构建层次摘要树处理全局问题的思路。"
+        },
+        {
+          "title": "Retrieval-Augmented Generation for Large Language Models: A Survey",
+          "url": "https://arxiv.org/abs/2312.10997",
+          "kind": "paper",
+          "note": "读 Advanced RAG 分类，定位检索前/中/后处理各方法。"
+        }
+      ]
+    },
+    {
+      "id": "graph-rag",
+      "title": "GraphRAG",
+      "title_zh": "GraphRAG",
+      "module_id": "rag",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 40,
+      "prerequisites": [
+        "rag-architecture",
+        "advanced-rag"
+      ],
+      "tags": [
+        "知识图谱",
+        "社区检测",
+        "map-reduce",
+        "全局查询",
+        "实体抽取"
+      ],
+      "summary": "掌握 GraphRAG 的图索引构建、社区检测与局部/全局查询两类流程，理解它相对向量 top-k 的适用边界与构建成本，并能实现可复现原型。",
+      "learning_objectives": [
+        "描述从文档到实体关系图再到社区摘要的索引构建流程",
+        "区分局部查询与全局查询各自适用的问题类型",
+        "实现社区检测、BFS 邻域检索与 map-reduce 全局摘要",
+        "量化图构建与全局查询的成本来源",
+        "识别实体抽取误差与社区划分质量对答案的影响"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "GraphRAG 把语料组织成**实体—关系图**：节点是实体，边是文档中共现或抽取出的关系，再在图上做社区划分并为每个社区预先生成摘要。查询时，局部问题沿图遍历找邻域证据，全局问题则对各社区摘要做 map-reduce 式的归纳。\n与[RAG 架构](course:rag-architecture)的向量 top-k 相比，它把「检索单元」从文本块换成**结构化的子图与社区**。一个具体数字：实现里的 4 篇文档抽取出 8 个实体、10 条边、2 个社区；全局查询只需对每个社区各读一次摘要（2 次 map + 1 次 reduce），而不是试图把散落在多处的证据都塞进有限的上下文窗口。\n它的目标不是取代向量检索，而是补上一类向量检索结构性失效的问题：**「整个语料主要在讲什么」「A 与 B 通过哪些中间实体关联」**这类需要对全库做归纳或沿关系链推理的查询。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "**top-k 的结构性盲区**：向量检索按与查询的相似度挑出局部最优的若干块。对于「这批文档涉及哪些主题」，没有哪个块能代表全库，top-k 只会返回几个高分片段，答案必然以偏概全；这类「query-focused summarization」问题需要的是覆盖率而非局部相似度。\n**跨文档的多跳关联**：文档 A 说「网关超时返回 E503」，文档 B 说「邮箱验证码超时需重新申请」，二者可能没有共享词项，但在图上通过「超时」「验证码」等实体连成一条路径。向量检索独立编码每个块，无法表达这种**中间节点**带来的间接关联。\n**成本与延迟的另一种形态**：图索引把一部分推理成本前移到离线阶段（实体抽取、关系抽取、社区检测、社区摘要生成），在线查询只需读摘要或做小范围图遍历。代价是构建昂贵、更新困难，且抽取质量直接决定图上有没有正确的边。\n失败模式：实体抽取漏掉关键实体或把同一实体拆成多个节点；共现边过密形成「超级社区」使社区摘要失去区分度；社区划分不稳定导致同一问题两次答案不同；全局查询掩盖了具体出处，难以给出 [doc_id] 级引用。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "图索引可写成三层结构：\n\n```math\n\\begin{aligned} &G = (V, E),  V = \\text{实体集,}E \\subseteq  V\\times V\\times D (\\text{带来源文档)} &communities = partition(G) \\to  \\{C_1, ..., C_m\\} &global_answer(q) = reduce(\\{ summarize(C_j, q) : j = 1..m \\}) \\end{aligned}\n```\n其中 D 是文档集合，边带来源以支持溯源；$\\operatorname{partition}$ 可以是连通分量、模块度优化（如 Leiden 类算法）或层次聚类；$\\operatorname{summarize}$ 是 map 阶段对社区内实体、关系与原文生成的摘要，$\\operatorname{reduce}$ 把 m 个社区级答案合并成最终回答。\n**局部查询**从种子实体出发做 k 跳邻域遍历，返回子图与原文档，复杂度约 O(度数^k)，适合「E503 与哪些实体相关」这类具体问题；**全局查询**遍历全部社区，复杂度 O(m·摘要长度)，适合「全库主题归纳」。二者的分界不是模型能力，而是**问题所需的证据范围**。\n定量例子（对应实现）：8 个实体、10 条边、2 个社区，全局查询的 map 阶段产出 2 份摘要（权重各 5），reduce 阶段合并出 `[('邮箱验证码', 2), ('显存', 2), ...]`。若社区数 m 从 2 增到 200，全局查询的 map 调用就变成 200 次——成本随社区数线性增长，这是设计社区粒度时的核心账本。\n索引质量可拆成三个可测项：实体抽取的召回率、边的正确率、社区划分的模块度或人工一致性。任一环节的低质量会沿流水线放大，且**无法靠在线重排修复**。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "构建与查询是两条独立链路：\n\n```diagram\n离线构建: 文档 ──▶ 切分 ──▶ 实体/关系抽取 ──▶ 图 G(V,E) 带来源\n                                    │\n                       ┌────────────┴────────────┐\n                       ▼                         ▼\n              社区检测(连通分量/ Leiden)    实体与关系描述\n                       │                         │\n                       └──────────┬──────────────┘\n                                  ▼\n                     社区摘要 C_1..C_m (预生成, 可缓存)\n在线查询: 问题 ──▶ 类型判定(局部 / 全局)\n                    │                    │\n                    ▼                    ▼\n         种子实体 ──▶ BFS 邻域    map: 各社区摘要回答\n                    │                    │\n              子图 + 原文档        reduce: 合并排序\n                    └────────┬───────────┘\n                             ▼\n                   答案 + 社区/实体级出处\n```\n组件职责：抽取层决定图的内容，社区检测决定归纳粒度，摘要层把图压缩成可读单元，查询路由决定走局部还是全局路径。时序上，社区摘要必须在离线阶段生成并缓存，否则全局查询的 m 次生成会让延迟不可接受。\n与[检索流水线](course:retrieval-pipeline)的关系：图路径通常作为**额外一路召回**与向量/词法通道并列，而不是替换它们；最终仍需要去重、预算检查与引用核查。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "下面用纯标准库实现一个**可复现的小型 GraphRAG 原型**：从文档中抽取实体、构建共现图，用并查集做社区检测，再分别实现局部查询（BFS 邻域）与全局查询（map 社区摘要 → reduce 合并）。实体抽取用预定义词表、社区检测用连通分量，都是对真实流程的可运行近似。\n\n```python\nfrom collections import Counter, defaultdict\n\n# ---------- 1. 实体抽取与图构建 ----------\nentities = [\"密码重置\", \"邮箱验证码\", \"网关超时\", \"E503\", \"KV缓存\", \"HNSW\", \"IVF-PQ\", \"显存\"]\ndocs = [\n    \"密码重置需要邮箱验证码；网关超时会返回 E503\",\n    \"邮箱验证码有效期十分钟，超时后需重新申请\",\n    \"KV缓存占用显存，与批量大小成正比\",\n    \"HNSW 与 IVF-PQ 是两类向量索引，显存开销不同\",\n]\ndef extract(text):\n    return [e for e in entities if e in text]\nedges = []\nfor i, d in enumerate(docs):\n    es = extract(d)\n    for a in es:\n        for b in es:\n            if a < b: edges.append((a, b, i))\nadj = defaultdict(set)\nfor a,b,_ in edges:\n    adj[a].add(b); adj[b].add(a)\n\n# ---------- 2. 社区检测：并查集求连通分量 ----------\nparent = {e:e for e in entities}\ndef find(x):\n    while parent[x] != x:\n        parent[x] = parent[parent[x]]; x = parent[x]\n    return x\ndef union(a,b):\n    ra,rb=find(a),find(b)\n    if ra!=rb: parent[ra]=rb\nfor a,b,_ in edges: union(a,b)\ncommunities=defaultdict(list)\nfor e in entities: communities[find(e)].append(e)\ncomms=list(communities.values())\n\n# ---------- 3. 局部查询：BFS 邻域 ----------\ndef local_query(seed, hops=1):\n    seen={seed}; frontier={seed}\n    for _ in range(hops):\n        nxt=set()\n        for x in frontier: nxt |= adj[x]\n        nxt -= seen; seen |= nxt; frontier=nxt\n    return sorted(seen)\n\n# ---------- 4. 全局查询：map(社区摘要) → reduce(合并) ----------\ndef community_summary(comm):\n    \"\"\"map：把社区相关文档的词频构成摘要（可复现的抽取式近似）。\"\"\"\n    words=Counter()\n    for i,d in enumerate(docs):\n        if any(e in d for e in comm):\n            words.update(extract(d))\n    return words\ndef global_query():\n    partial=[]\n    for c in comms:\n        w=community_summary(c)\n        partial.append((c, w))\n    # reduce：合并各社区摘要并按权重排序，取代表实体\n    total=Counter()\n    for _,w in partial: total.update(w)\n    return partial, total.most_common(4)\n\nprint(\"entities =\", len(entities), \"edges =\", len(edges), \"communities =\", len(comms))\nfor c in comms: print(\"  community:\", c)\nprint(\"local_query(E503, hops=1) =\", local_query(\"E503\"))\npartial, top = global_query()\nprint(\"map summaries =\", [(c, sum(w.values())) for c,w in partial])\nprint(\"reduce top entities =\", top)\nassert len(comms) >= 2 and \"邮箱验证码\" in local_query(\"E503\")\nprint(\"OK\")\n```\n\n预期结果：`entities = 8 edges = 10 communities = 2`，两个社区分别是「密码重置/邮箱验证码/网关超时/E503」与「KV缓存/HNSW/IVF-PQ/显存」；`local_query(E503, hops=1)` 返回 `['E503', '密码重置', '网关超时', '邮箱验证码']`，说明图结构能沿边走到词面不相邻的相关实体；`map summaries` 给出每个社区的摘要权重（各 5），`reduce top entities` 输出 `[('邮箱验证码', 2), ('显存', 2), ('密码重置', 1), ('网关超时', 1)]`，最后 `OK`。注意 map-reduce 的每一步都是**确定性、可核查**的，这正是全局查询相对「把 top-k 块塞进提示词」的核心区别。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**大规模文档集的全局综述**：研究报告、会议纪要、新闻聚合，问题形如「主要争议点有哪些」。配置上社区数 m 取几十到几百，map 阶段可并发；摘要要带社区 id 以便 reduce 时追溯，并对每个社区保留代表原文链接。\n**关系链问答**（合规、尽调、故障归因）：问题形如「A 实体通过哪些中间环节影响 B」。用局部查询做 2–3 跳 BFS，边必须带来源文档 id，否则推理链无法审计；可与向量检索并联，用图邻域结果补充词面不相关的中间证据。\n**增量更新频繁的场景**：图索引的弱点是重建成本高。可采用分层策略——新文档先进入普通向量索引并定期批量并入图，社区摘要按受影响社区局部重算；[智能体记忆](course:agent-memory)课程中讨论的结构化记忆与图索引在更新语义上有相似问题，可对照阅读。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 方面 | 优势 | 代价与边界 |\n|---|---|---|\n| 全局归纳 | map-reduce 覆盖全库，缓解 top-k 以偏概全 | 构建与摘要生成昂贵，成本随社区数线性增长 |\n| 多跳关联 | 图遍历可发现间接关系 | 抽取误差会断链，且误差无法在线修复 |\n| 结构化 | 实体/关系/社区可作中间证据与出处 | 引用通常只到社区或实体级，难到块级 |\n| 增量更新 | 可局部重算受影响社区 | 社区划分变化会引发大范围摘要失效 |\n| 与向量检索 | 可并联互补 | 多一路索引与查询路由，系统复杂度上升 |\n\n> **研究状态：** GraphRAG 及其轻量化变体（如 LightRAG）在各自论文的数据集上报告了对全局摘要类问题的改善，但社区划分质量、抽取器误差传播、成本收益比以及与传统混合检索的对比仍缺乏跨领域的一致结论；相关方法属活跃研究方向，工程采用前应在自有语料与问题集上做对照评估，不宜把论文结论当作普适定论。\n\n常见误用：把所有问答都走全局路径；社区粒度过粗使摘要互相重复；忽略边上的来源文档导致无法溯源；图构建后长期不更新却用旧社区摘要回答时效问题；只报答案质量不报构建与查询成本。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[RAG 架构](course:rag-architecture)提供基础的上下文预算与生成循环，GraphRAG 的社区摘要最终仍要落进同一个窗口；[高级 RAG](course:advanced-rag)从查询侧（分解、迭代）处理多跳问题，本课则从索引侧（图与社区）处理，两条路线互补。\n[检索流水线](course:retrieval-pipeline)负责把图路径作为额外一路纳入并发、超时与降级；[智能体记忆](course:agent-memory)讨论结构化记忆的写入与更新语义，与图索引的增量难题可对照。\n[检索评估](course:retrieval-evaluation)提供覆盖率与分层归因方法，用来判断「图路径是否真的带来净收益」而不是只看个案效果。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：跑通图构建与两类查询，量化社区粒度对全局成本的影响。\n**步骤**：\n1. 运行上面的脚本，记录 `entities / edges / communities` 两个数表与 `reduce top entities`。\n2. 把 `hops` 改成 2，比较 `local_query` 是否覆盖到第二个社区（观察跨社区连接是否成立）。\n3. 向 `docs` 添加一条同时含「E503」与「HNSW」的文档，观察社区数是否合并为 1、摘要区分度如何变化。\n4. 手动把某实体从 `entities` 词表删掉（模拟抽取漏召），检查哪些边与查询路径随之消失。\n**预期观察**：新增桥接文档会让两个社区合并，全局摘要从 2 份变成 1 份、成本下降但区分度也下降；抽取漏召直接切断局部查询路径，且在线重排无法补回。\n**思考题**：(1) 为什么社区摘要必须离线生成并缓存？提示：全局查询的 map 次数等于社区数，在线逐社区生成会把延迟放大 m 倍。(2) 图路径与向量路径并联时，如何避免同一证据重复进入提示词？提示：统一 `chunk_id`/来源文档 id，在融合层按内容哈希去重，再做预算检查。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：GraphRAG 主要解决向量 RAG 的哪类失效？\n**考察点**：问题类型与结构。**回答要点**：全局归纳（top-k 以偏概全）与跨文档多跳关联（需要中间节点）；前者靠社区摘要的 map-reduce 覆盖全库，后者靠图遍历沿关系链取证。\n\n### 问题二：局部查询与全局查询在成本和实现上有什么不同？\n**考察点**：复杂度建模。**回答要点**：局部是 k 跳 BFS，成本约 O(度数^k)，返回子图与原文；全局遍历 m 个社区，成本 O(m·摘要长度) 且摘要需离线预生成，返回合并后的归纳答案。\n\n### 问题三：图索引上线后答案频繁「断链」，怎么排查？\n**考察点**：误差传播。**回答要点**：先看实体抽取召回（同一实体是否被拆成多节点），再看边正确率与共现阈值，最后看社区划分稳定性；这类错误发生在离线构建阶段，在线调权重或重排都修不了。\n\n### 问题四：什么时候不该用 GraphRAG？\n**考察点**：选型边界。**回答要点**：语料小、问题多为单点事实查询、更新频繁而图重建成本高、或需要精确到块级引用时；先用普通混合检索做基线，只有在全局/多跳类问题上观察到明确差距再引入。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *From Local to Global: A Graph RAG Approach to Query-Focused Summarization*，重点看实体知识图、社区检测、社区摘要与 map-reduce 全局查询的完整设计，以及它为何选择「全局摘要」而非「top-k 检索」作为评测目标；再读 *LightRAG: Simple and Fast Retrieval-Augmented Generation*，比较其图结构简化与增量更新策略，关注成本与延迟的改进口径。\n然后读 *RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval*，把「层次摘要树」与「社区图」两种索引侧的层次化组织方式对照，理解它们与[高级 RAG](course:advanced-rag)中查询侧分解的分工。阅读时记录三项可核对的量：实体/节点数、社区或层数、全局查询的 map 调用次数，用它们估算自己的构建与查询成本。"
+        }
+      ],
+      "related_courses": [
+        "rag-architecture",
+        "advanced-rag",
+        "retrieval-pipeline",
+        "agent-memory",
+        "retrieval-evaluation"
+      ],
+      "references": [
+        {
+          "title": "From Local to Global: A Graph RAG Approach to Query-Focused Summarization",
+          "url": "https://arxiv.org/abs/2404.16130",
+          "kind": "paper",
+          "note": "读实体图、社区检测、社区摘要与 map-reduce 全局查询的完整设计。"
+        },
+        {
+          "title": "LightRAG: Simple and Fast Retrieval-Augmented Generation",
+          "url": "https://arxiv.org/abs/2410.05779",
+          "kind": "paper",
+          "note": "读图结构简化与增量更新策略，比较成本与延迟口径。"
+        },
+        {
+          "title": "RAPTOR: Recursive Abstractive Processing for Tree-Organized Retrieval",
+          "url": "https://arxiv.org/abs/2401.18059",
+          "kind": "paper",
+          "note": "读层次摘要树，与社区图式索引对照。"
+        }
+      ]
+    },
+    {
+      "id": "retrieval-evaluation",
+      "title": "Retrieval Evaluation",
+      "title_zh": "检索评估",
+      "module_id": "rag",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 40,
+      "prerequisites": [
+        "retrieval-pipeline"
+      ],
+      "tags": [
+        "qrel",
+        "nDCG",
+        "MRR",
+        "bootstrap",
+        "错误分析"
+      ],
+      "summary": "深入掌握检索评估的指标体系与统计方法：实现 Recall/MRR/nDCG，构造评估集与分层错误分析，并用配对 bootstrap 判断 A/B 提升是否显著。",
+      "learning_objectives": [
+        "推导并实现 Recall@k、Precision@k、MRR 与 nDCG@k",
+        "说明分级相关性与位置折扣对指标的影响",
+        "设计可复用的 qrel 评估集并避免标注泄漏",
+        "用配对 bootstrap 判断 A/B 差异是否显著",
+        "按阶段和查询类型做分层错误分析并定位回归"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "检索评估用一份**标注集**把「排序好不好」变成可计算的量：对每个查询 q，qrel 给出相关文档集合（或分级相关性），系统给出排序结果 run，指标度量两者的契合程度。它是调参、A/B 与回归测试的唯一可靠依据。\n一个具体数字：12 个查询、每个标注约 3 条相关文档，共约 36 条判断，就能支撑一次初步的 A/B 对比；而实现里的配对 bootstrap 用 2000 次按查询重采样，把 $\\delta = +0.0250$ 的微小提升判为显著（95% CI [+0.0100, +0.0400]，p = 0.001）。没有这一步，绝大多数「权重调好了」的结论都只是噪声。\n指标族分工明确：**Recall@k** 看候选集覆盖（检索层的上界），**Precision@k** 看前 k 条的纯度（直接关系上下文预算），**MRR** 看首个相关结果的位置（导航类查询），**nDCG@k** 看带分级相关性的整体排序质量（最常用于选模型与融合参数）。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "**参数太多，直觉不可靠**：块大小、top-k、ANN 的 `nprobe`、RRF 的 k 与权重、重排候选数 C、查询改写阈值——[检索流水线](course:retrieval-pipeline)里几乎每个组件都有旋钮。没有统一评估集，每次改动只能靠「试几个问题看看」，既无法比较也无法回滚。\n**指标错配会误导优化方向**：用 recall@k 评估重排（它不产生新候选）永远看不出收益；只看 nDCG@10 而生成端只用 top-5，优化的是不会被消费的位置；只看答案正确率则无法区分「检索没召回到」与「证据在场但模型没用」，把两类问题混为一谈。\n**小提升的统计陷阱**：$\\delta = +0.025$ 这类差异在几十个查询上极易由抽样波动产生。若不按查询配对做显著性检验，团队会不断把噪声当成改进并累积无效复杂度。\n**评估集本身也会失效**：标注不全（未标注的相关文档被当成不相关，压低 Precision）、查询与训练集重叠导致基准污染、评估集长期不更新而被调参隐式过拟合、用生成模型自动标注却未校验判定器偏差。这些都是**评估系统的故障**，比检索系统的故障更难发现。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "设 $R_q$ 为查询 q 的相关文档集合，`run_q` 为排序结果，$\\operatorname{rel}(q,d)$ 为分级相关性（0/1/2）：\n\n```math\n\\begin{aligned} &Recall@k    = |\\{d \\in  run_q[:k] : d \\in  R_q\\}| / |R_q| &Precision@k = |\\{d \\in  run_q[:k] : rel(q,d) > 0\\}| / k &MRR         = (1/|Q|) \\cdot  \\sum _q 1 / rank_q(first relevant) &DCG@k       = \\sum _{i=1}^{k} (2^{rel(q, run_q[i])} - 1) / log2(i+1) &nDCG@k      = DCG@k / IDCG@k \\end{aligned}\n```\n其中 IDCG@k 是把全部相关文档按相关性降序排列得到的理想 DCG，$\\operatorname{log2}(i+1)$ 是位置折扣：第 1 位权重 1，第 2 位约 0.63，第 3 位 0.5。使用 $2^{\\operatorname{rel}} - 1$ 而非 $\\operatorname{rel}$ 是为了**强调高度相关文档**：rel=2 的增益是 3，是 rel=1 的三倍。\n数值例子（对应实现）：q1 的 qrel 为 {0:2, 1:1, 4:1}，run 为 [0,4,2,1,3,5]。前 3 位命中 0 与 4，Recall@3 = 2/3 ≈ 0.667，MRR = 1.0；DCG@3 = 3/1 + 1/1.585 + 0 = 3.631，IDCG@3 = 3/1 + 1/1.585 + 1/2 = 4.131，nDCG@3 ≈ 0.879。q3 的首个相关文档在第 2 位，MRR 掉到 0.5，且前 3 位只覆盖 1/3 相关文档，nDCG@3 落到 0.458——一张指标表就能把「排序靠后」与「覆盖不足」分开。\n**显著性检验**：A/B 两个系统在同一组查询上的分数是**配对**样本，正确做法是按查询重采样（paired bootstrap）或做配对 t 检验/置换检验，而不是把文档当独立样本。实现中 B 在 12 个查询里赢 10 个，重采样 2000 次得到 delta 的 95% CI 全为正，才敢说「B 更好」。\n**分层错误分析**：把查询按「是否含精确串」「查询长度」「领域」「答案类型」分组，分别算指标；再沿流水线分层——暴力检索上界、ANN 候选 recall@C、融合后 nDCG@k、重排后 nDCG@k、端到端忠实度。逐层相减即可定位损失发生在哪一段。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "评估流水线的完整链路：\n\n```diagram\n语料采样 ──▶ 查询集构建(真实日志/人工出题) ──▶ 标注(qrel, 分级)\n                                    │\n                    ┌───────────────┴───────────────┐\n                    ▼                               ▼\n        系统 A run_a (带 trace)          系统 B run_b (带 trace)\n                    │                               │\n                    └───────────────┬───────────────┘\n                                    ▼\n              指标计算: R@k / P@k / MRR / nDCG@k\n                                    │\n                    ┌───────────────┼───────────────┐\n                    ▼               ▼               ▼\n          配对 bootstrap     分层(查询类型)    分层(流水线阶段)\n                    │               │               │\n                    └───────────────┴───────────────┘\n                                    ▼\n                     回归门禁 / 参数决策 / 错误清单\n```\n组件职责：查询集与 qrel 是事实来源，run 必须携带 trace 以支持分层，指标层统一口径，显著性层判断差异是否可信，回归门禁把结论固化成 CI 中的自动检查。时序上，**评估集一旦冻结就不能因调参而改动**，新需求应新增查询而不是重写旧标注。\n与离线压测的区别：[推理性能压测](course:benchmarking)关注延迟、吞吐与 P99，本课关注排序质量；一个参数（如增大 C）常常同时改善质量、恶化延迟，因此两类评估必须一起看，各自有独立门禁。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "第一段实现**全套核心检索指标**：Recall@k、Precision@k、MRR、nDCG@k（支持分级相关性），并在三个查询的 qrel 与排序结果上逐项打印。\n\n```python\nimport math\n\n# qrel: 每个查询的相关文档及分级相关性 (0=不相关, 1=相关, 2=高度相关)\nQREL = {\n    \"q1\": {0:2, 1:1, 4:1},\n    \"q2\": {5:2, 4:1},\n    \"q3\": {0:1, 1:2, 3:1},\n}\nRUN = {\n    \"q1\": [0, 4, 2, 1, 3, 5],\n    \"q2\": [5, 0, 1, 4, 2, 3],\n    \"q3\": [5, 1, 2, 0, 4, 3],\n}\n\ndef rel(q, d): return QREL[q].get(d, 0)\ndef recall_at(run, q, k):\n    R = {d for d,g in QREL[q].items() if g > 0}\n    return len({d for d in run[:k] if d in R}) / len(R)\ndef precision_at(run, q, k):\n    return sum(1 for d in run[:k] if rel(q,d) > 0) / k\ndef mrr(run, q, k=None):\n    for r, d in enumerate(run[:k] if k else run, 1):\n        if rel(q,d) > 0: return 1.0/r\n    return 0.0\ndef ndcg_at(run, q, k):\n    dcg = sum((2**rel(q,d) - 1) / math.log2(i+2)\n              for i,d in enumerate(run[:k]))\n    ideal = sorted((2**g - 1 for g in QREL[q].values() if g>0), reverse=True)[:k]\n    idcg = sum(g / math.log2(i+2) for i,g in enumerate(ideal))\n    return dcg / idcg if idcg else 0.0\n\nprint(\"query  R@3  P@3  MRR   nDCG@3\")\nfor q in QREL:\n    run = RUN[q]\n    print(f\"  {q}   {recall_at(run,q,3):.3f} {precision_at(run,q,3):.3f} \"\n          f\"{mrr(run,q):.3f}  {ndcg_at(run,q,3):.3f}\")\nfor name, fn in [(\"mean R@3\", lambda r,q: recall_at(r,q,3)),\n                 (\"mean MRR\", lambda r,q: mrr(r,q)),\n                 (\"mean nDCG@3\", lambda r,q: ndcg_at(r,q,3))]:\n    print(name, \"=\", round(sum(fn(RUN[q],q) for q in QREL)/len(QREL), 3))\nassert 0 < ndcg_at(RUN[\"q2\"], \"q2\", 3) < 1\nprint(\"OK\")\n```\n\n预期结果：$q1$ 的 $R@3 = 0.667$、$\\mathrm{MRR} = 1.000$、$\\operatorname{nDCG}@3 = 0.879$；$q2$ 的 $R@3 = 0.500$、$\\operatorname{nDCG}@3 = 0.826$；$q3$ 的 $R@3 = 0.333$、$\\mathrm{MRR} = 0.500$、$\\operatorname{nDCG}@3 = 0.458$；汇总 $\\operatorname{mean} R@3 = 0.5$、$\\operatorname{mean} \\mathrm{MRR} = 0.833$、$\\operatorname{mean} \\operatorname{nDCG}@3 = 0.721$，最后 `OK`。对比 q1 与 q3 可以看出：q1 把高度相关文档放在第 1 位，nDCG 高；q3 首个相关文档落在第 2 位且截断了另外两条，MRR 与 nDCG 同时下降——**不同指标暴露的是不同失效**。\n\n第二段是 **A/B 对比与配对 bootstrap 显著性检验**，回答「小提升是不是噪声」：\n\n```python\n# A/B 对比 + 配对 bootstrap 显著性检验（固定种子，可复现）\nimport random\nrandom.seed(7)\n\n# 两个系统在 12 个查询上的 nDCG@10，来自同一份标注集\nA = [0.62, 0.71, 0.55, 0.80, 0.48, 0.66, 0.73, 0.59, 0.68, 0.51, 0.77, 0.64]\nB = [0.65, 0.74, 0.53, 0.82, 0.55, 0.69, 0.75, 0.61, 0.66, 0.58, 0.79, 0.67]\nn = len(A)\ndef mean(x): return sum(x)/len(x)\ndelta = mean(B) - mean(A)\n\ndef paired_bootstrap(a, b, rounds=2000):\n    diffs = []\n    for _ in range(rounds):\n        idx = [random.randrange(n) for _ in range(n)]   # 按查询重采样\n        diffs.append(mean([b[i] for i in idx]) - mean([a[i] for i in idx]))\n    diffs.sort()\n    lo, hi = diffs[int(0.025*rounds)], diffs[int(0.975*rounds)]\n    p = sum(1 for d in diffs if d <= 0) / rounds\n    return lo, hi, p\n\nlo, hi, p = paired_bootstrap(A, B)\nwins = sum(1 for x,y in zip(A,B) if y > x)\nprint(f\"mean_A = {mean(A):.4f}  mean_B = {mean(B):.4f}  delta = {delta:+.4f}\")\nprint(f\"per-query wins B/A = {wins}/{n}\")\nprint(f\"bootstrap 95% CI = [{lo:+.4f}, {hi:+.4f}]  p(delta<=0) = {p:.3f}\")\nprint(\"significant =\", lo > 0)\nassert wins >= 9\nprint(\"OK\")\n```\n\n预期结果：$mean_A = 0.6450 mean_B = 0.6700 \\delta = +0.0250$、`per-query wins B/A = 10/12`、`bootstrap 95% CI = [+0.0100, +0.0400]`、$p(\\delta \\le 0) = 0.001$、`significant = True`，最后 `OK`。注意 $\\delta$ 只有 0.025，单看均值很容易被当成噪声；按**查询**配对重采样（而非按文档）才是对口的检验单位，同时 `wins` 给出分层视图，能发现「整体提升但某类查询退化」。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "**融合参数选型**：为[混合检索](course:hybrid-search)扫描 RRF 的 k 与通道权重，以 nDCG@10 为主指标，同时按「含精确串 / 描述性长句」分组看，避免总体均值掩盖某一类查询的退化；最终用配对 bootstrap 确认最优配置相对基线显著。\n**重排模型升级回归**：因为重排不产生新候选，主指标应是 nDCG@5 与 Precision@5，同时固定 recall@C 作为上界监控。CI 中把「nDCG@5 不下降且 P99 不超过阈值」设为门禁，任何一侧失败即阻断合并。\n**RAG 端到端评估**：检索指标之外还需上下文层（证据覆盖率、位置分布）与生成层（忠实度、答案正确率）。ARES 与 Ragas 一类框架提供自动化评估思路，但**自动判定器本身需要一小份人工标注校准**，否则会把判定器偏差写进结论；这一步应在报告中明确说明证据边界。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 指标 | 优势 | 代价与边界 |\n|---|---|---|\n| Recall@k | 直接衡量候选覆盖上界 | 依赖完整标注，未标注相关文档会低估 |\n| Precision@k | 对齐上下文预算 | 对标注完整性与 k 的选择敏感 |\n| MRR | 适合导航/单答案查询 | 只关心首个相关结果，忽略后续排序 |\n| nDCG@k | 支持分级相关性与位置折扣 | 增益函数与 k 需固定口径才能比较 |\n| 配对 bootstrap | 判断小提升是否可信 | 查询数少时区间宽，需报告 CI 而非只报 p |\n| 自动判定器 | 可大规模评估 | 判定器偏差会污染结论，需人工锚点 |\n\n常见误用：用 recall@k 评估重排；评估集与调参集不分离；只报总体均值不做分层；把文档当独立样本做显著性检验；换标注口径后与历史数值直接比较；忽略未标注相关文档造成的指标低估；只做质量评估不做[推理性能压测](course:benchmarking)导致延迟回归。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "[检索流水线](course:retrieval-pipeline)输出带 trace 的 run 与降级标记，是分层错误分析的数据基础；没有 trace，指标只能告诉我们「变差了」而不能告诉我们「哪一段变差」。\n[混合检索](course:hybrid-search)与[重排模型](course:rerankers)是评估最常见的两个调参对象，前者看候选覆盖与 nDCG，后者看 nDCG@k 与 Precision@k，指标选择必须与组件的职责一致。\n[RAG 架构](course:rag-architecture)提供上下文层与生成层的评估维度，[推理性能压测](course:benchmarking)提供延迟与吞吐维度，二者与本课的排序质量共同构成完整的上线门禁。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "**目标**：实现指标、复现显著性检验，并亲手做一次分层错误分析。\n**步骤**：\n1. 运行第一段代码，核对 q1 与 q3 的四个指标，解释为何 q3 的 MRR 与 nDCG 同时下降。\n2. 把 $k$ 从 3 改成 5，观察 Recall 上升而 Precision 可能下降，记录这一权衡。\n3. 把 `QREL[\"q1\"]` 中高度相关文档的 rel 从 2 改成 1，观察 nDCG@3 变化而 Recall@3 不变。\n4. 运行第二段代码，把 $B$ 数组改成只在 6 个查询上略胜，观察 CI 是否跨 0、`significant` 是否翻转。\n**预期观察**：k 增大提升覆盖但降低纯度；分级相关性只影响 nDCG 不影响 Recall；样本优势变弱时 CI 跨 0，说明「均值更高」不足以支撑上线决策。\n**思考题**：(1) 为什么 bootstrap 要按查询而不是按文档重采样？提示：同一查询内的文档不独立，系统改动的效果以查询为单位配对。(2) 若 nDCG@10 提升但端到端答案正确率不变，可能是什么原因？提示：改善的位置在生成端未消费的 top-10 尾部，或上下文位置效应让新证据被忽略。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：推导 nDCG@k，并说明为什么用 2^rel − 1 作为增益。\n**考察点**：指标原理。**回答要点**：DCG 累加增益除以 log2(i+1) 的位置折扣，再除以理想排序的 IDCG 归一化；指数增益强调高度相关文档，使「把最相关的排前面」获得显著区分度。\n\n### 问题二：重排上线后该看哪些指标，为什么不该看 Recall@k？\n**考察点**：指标与职责匹配。**回答要点**：重排不产生新候选，recall@C 是硬上界，Recall@k 对它不敏感；应看 nDCG@k、Precision@k 与 MRR，并固定 recall@C 作上界监控，同时看 P99 延迟。\n\n### 问题三：A/B 显示 nDCG 提升 0.025，能否上线？\n**考察点**：统计严谨性。**回答要点**：先做配对 bootstrap 或置换检验报告 95% CI，再看按查询类型的分层结果与性能回归；CI 跨 0 或某类查询明显退化则不能仅凭均值上线。\n\n### 问题四：评估集里「未标注的相关文档」会造成什么问题，如何缓解？\n**考察点**：标注质量。**回答要点**：会被当成不相关而低估 Precision/nDCG，且不同系统受影响的程度可能不同造成比较偏差；可用池化标注（多系统 top-k 并集交人工判断）、抽样校验未标注文档、报告标注覆盖率与一致性。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 *BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models*，重点看它如何构造跨领域查询集、统一评估口径，以及 nDCG@10 作为主指标的理由；再对照 NIST 的 *trec_eval* 工程实现，把本课手写的 Recall/MRR/nDCG 与工业级工具的口径逐项核对（尤其是分级相关性与截断处理）。\n接着读 *ARES: An Automated Evaluation Framework for Retrieval-Augmented Generation Systems* 与 *Ragas: Automated Evaluation of Retrieval Augmented Generation*，看上下文相关性、忠实度、答案相关性等生成侧维度如何自动化，并特别留意它们对判定器与少量人工标注的依赖——这是证据边界所在。最后用 *MTEB* 的检索与重排任务子集理解「模型级评测」与「系统级评测」的区别：前者固定数据集比模型，后者必须用自己的 qrel 与 trace 比整个流水线。读完给自己一张门禁表：质量指标、显著性与延迟各由谁负责。"
+        }
+      ],
+      "related_courses": [
+        "retrieval-pipeline",
+        "hybrid-search",
+        "rerankers",
+        "rag-architecture",
+        "benchmarking"
+      ],
+      "references": [
+        {
+          "title": "BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models",
+          "url": "https://arxiv.org/abs/2104.08663",
+          "kind": "paper",
+          "note": "读跨领域评估集构造与 nDCG@10 主指标口径。"
+        },
+        {
+          "title": "trec_eval: Evaluation software used in the Text Retrieval Conference",
+          "url": "https://github.com/usnistgov/trec_eval",
+          "kind": "engineering",
+          "note": "对照工业级工具的 Recall/MRR/nDCG 实现口径与分级相关性处理。"
+        },
+        {
+          "title": "ARES: An Automated Evaluation Framework for Retrieval-Augmented Generation Systems",
+          "url": "https://arxiv.org/abs/2311.09476",
+          "kind": "paper",
+          "note": "读自动化 RAG 评估维度与其对判定器、人工标注的依赖。"
+        },
+        {
+          "title": "Ragas: Automated Evaluation of Retrieval Augmented Generation",
+          "url": "https://arxiv.org/abs/2309.15217",
+          "kind": "paper",
+          "note": "读忠实度、答案相关性等生成侧自动评估指标。"
+        },
+        {
+          "title": "MTEB: Massive Text Embedding Benchmark",
+          "url": "https://arxiv.org/abs/2210.07316",
+          "kind": "paper",
+          "note": "读检索与重排任务子集，区分模型级评测与系统级评测。"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1839 @@
+{
+  "schema_version": "1.0",
+  "module_id": "inference-optimization",
+  "courses": [
+    {
+      "id": "inference-pipeline",
+      "title": "Inference Pipeline",
+      "title_zh": "推理流水线",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 25,
+      "prerequisites": [
+        "decoder-only-architecture",
+        "autoregressive-generation"
+      ],
+      "tags": [
+        "推理流水线",
+        "serving",
+        "TTFT",
+        "自回归"
+      ],
+      "summary": "梳理一次大模型请求从文本到 Token 流的完整链路：分词、调度、预填充、逐步解码、反分词与停止判定，并能用一个可运行的时间账本解释首 Token 延迟与每 Token 延迟从何而来。",
+      "learning_objectives": [
+        "画出推理流水线的组件与数据流，并说明每个阶段的职责",
+        "区分预填充阶段与解码阶段，解释二者在时间账本上的不同贡献",
+        "用可运行脚本估算一次请求的总耗时与首 Token 延迟",
+        "识别流式输出、停止条件与调度策略对用户体验的影响"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义与边界\n推理流水线（Inference Pipeline）指一个文本请求进入服务后，变成一段流式返回的 Token 序列所经过的全部确定性步骤。它不是模型结构本身，而是围绕模型的一次执行编排：分词器把文本变成 Token ID，调度器决定这一轮和谁一起算，模型先做一次并行前向得到第一个 Token 与初始状态，之后进入逐步生成循环，最后反分词、判定停止并把增量文本推给客户端。\n\n一个具体量级：一个 70 亿参数模型以 FP16 保存权重约占 14 GB 显存，这部分在进程生命周期内常驻；某次请求输入 512 个 Token、输出 128 个 Token，那么模型要被调用 1 次预填充加 128 次单步解码，共 129 次前向。流水线的职责就是让这 129 次调用既正确又便宜。\n\n边界要划清：本模块讨论的是单次请求的执行链路与服务侧编排，不涉及参数如何训练得到，也不涉及Attention 的完整数学推导；后者分别属于 [自回归生成](course:autoregressive-generation) 与模型基础模块。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 没有流水线视角会发生什么\n最早的做法是把一次生成当成一串彼此独立的前向调用：每生成一个 Token 都把完整输入重新送进模型。这样第 t 步会重复计算前 t−1 步的键与值，复杂度从线性退化为平方级。以 512 个输入 Token 为例，生成 128 个 Token 会反复处理约 4 万个 Token 位置，而不是 640 个。\n\n第二个痛点是显存与请求的错配。若按请求级批处理组织，一个批次必须等最慢的请求生成完才释放，短请求被长请求拖住，GPU 在批次尾部大量空转。第三个痛点是指标混乱：把总耗时除以输出长度会得到看似合理的每 Token 时间，却掩盖了首个 Token 之前那段明显更长的等待。\n\n失败模式也很典型：没有统一的停止判定与反分词环节，流式接口会把半个 UTF-8 字符切开发送，或在达到最大长度时截断在句中；没有状态管理，多轮对话会把历史反复编码。这些都不是模型能力问题，而是流水线缺位。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 状态转移与时间账本\n自回归生成可以写成状态转移：初始状态是输入序列 x₁…xₙ，第 t 步把当前状态映射为词表上的 logits，采样得到 yₜ，再把 yₜ 追加进状态。关键约束是第 t+1 步依赖第 t 步的输出，因此这些步骤无法在时间上并行，只能被不同请求之间并行。\n\n```math\n\\begin{aligned} &T_total = T_prefill + N_out \\times  T_decode + T_stream &TTFT = T_queue + T_prefill + T_first_sample &TPOT = (T_total - TTFT) / (N_out - 1) \\end{aligned}\n```\n\n符号解释：T_prefill 是并行处理全部输入 Token 的一次前向耗时；N_out 是输出 Token 数；T_decode 是生成单个 Token 的平均耗时；T_stream 包含反分词与网络传输；T_queue 是排队等待调度的时间；TTFT 是首 Token 延迟；TPOT 是后续每 Token 延迟。直觉是：输入越长，TTFT 越大；输出越长，总耗时越大但 TPOT 基本不变。\n\n数值例子：设 T_queue = 20 ms，T_prefill = 180 ms，T_decode = 25 ms，N_out = 128，则 TTFT ≈ 200 ms，总耗时 ≈ 200 + 127 × 25 = 3375 ms。若把输入从 512 加长到 2048，T_prefill 大致随输入量增长到 720 ms，TTFT 变成约 740 ms，而 TPOT 仍是 25 ms。这个不对称正是 [首 Token 延迟](course:ttft) 单独成为一门课的原因。\n\n资源账本由三项组成：常驻权重、随序列增长的缓存状态、以及每层临时激活。前两项决定能同时服务多少请求，第三项决定一次前向的峰值余量。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 组件与时序\n```diagram\nHTTP 请求 ──▶ Tokenize ──▶ 调度器(组批/排队) ──▶ Prefill(并行 n 个输入)\n                              │                        │\n                              │                        ▼\n                              │                 初始 KV 状态 + 首个 logits\n                              │                        │\n                              ▼                        ▼\n                     迭代级调度 ◀──── Decode 循环(每步 1 个 Token)\n                              │                        │\n                              │                        ▼\n                              │             采样 / 停止判定 / Detokenize\n                              │                        │\n                              └────────────────────────┴──▶ SSE 流式增量\n```\n\n数据流说明：Tokenizer 只跑一次；调度器在每次迭代重新决定批次成员，这就是 Orca 提出的迭代级调度；Prefill 一次写入完整初始状态；Decode 循环每步读取状态、追加一个位置、产生一个 Token；反分词器必须维护增量缓冲，避免在多字节字符中间断裂。\n\n职责边界很重要：调度器不碰张量，模型内核不碰 HTTP；停止条件与采样参数属于请求级状态，由运行时在每个迭代检查。时序上，客户端在 TTFT 之后开始持续收到增量，直到停止条件触发或达到最大输出长度。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 一个可运行的时间账本\n下面用纯标准库模拟流水线，不依赖 GPU 或第三方包。它把耗时拆成排队、预填充、逐步解码与流式开销，便于观察参数如何改变 TTFT 与 TPOT。\n\n```python\ndef serve(prompt_tokens=512, out_tokens=128, queue_ms=20.0,\n         prefill_ms_per_tok=0.35, decode_ms=25.0, stream_ms=0.4):\n    # 简化模型：prefill 与输入长度成正比，decode 每步固定耗时\n    t_prefill = prompt_tokens * prefill_ms_per_tok\n    ttft = queue_ms + t_prefill + stream_ms\n    total = ttft + (out_tokens - 1) * (decode_ms + stream_ms)\n    tpot = (total - ttft) / (out_tokens - 1)\n    return dict(ttft_ms=ttft, tpot_ms=tpot, total_ms=total)\n\ndef stream_tokens(prompt, k):\n    # 模拟逐 Token 生成与停止判定；仅演示时序，不做真实采样\n    produced = []\n    for i in range(k):\n        tok = chr(ord('A') + i % 26)\n        produced.append(tok)\n        if tok == 'Z':\n            break\n    return produced\n\nif __name__ == '__main__':\n    for n in (128, 512, 2048):\n        r = serve(prompt_tokens=n)\n        print(n, 'TTFT=%.1fms' % r['ttft_ms'],\n              'TPOT=%.2fms' % r['tpot_ms'], 'total=%.1fms' % r['total_ms'])\n    print('tokens=', stream_tokens('hello', 40))\n```\n\n预期结果（数值按上述简化模型）：输入 128 时 TTFT ≈ 65.2 ms，512 时 ≈ 199.6 ms，2048 时 ≈ 737.2 ms；三者的 TPOT 恒为 25.40 ms，总耗时约 3.3 秒量级。tokens 列表应在 'Z' 处停止，共 26 个元素。这个实验把流水线的时间账本变得可复现：改 decode_ms 只影响 TPOT，改 prefill_ms_per_tok 只影响 TTFT。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类典型场景\n**交互式聊天**：优先压低 TTFT 与 TPOT 的尾部。配置上限制单次组批规模、给等待时间设上限，并开启流式返回；权衡是 GPU 利用率下降，单位 Token 成本上升。此时调度器应让新请求的预填充尽快插入，而不是攒大批次。\n\n**离线批量生成**：输入长、输出长、无在线 SLO。可以把大批次与长前缀复用拉满，允许排队数百毫秒换取吞吐；停止条件放宽到最大长度即可，反分词可以整段输出而非增量流式。\n\n**结构化输出与工具调用**：流水线要在采样环节加入约束解码或语法状态机，并把停止条件换成特定结束标记。这类请求对反分词的增量缓冲更敏感，因为 JSON 片段必须可增量解析；实践中会禁用多余的前缀裁剪，避免破坏缓存复用。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与误用\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 阶段拆分 | 首 Token 与后续 Token 可分别优化 | 两套资源模型，调度更复杂 | 用平均延迟掩盖 TTFT 长尾 |\n| 迭代级调度 | 短请求不必等长请求 | 每步都有调度开销与状态迁移 | 在极小并发下照搬，收益为负 |\n| 状态复用 | 避免平方级重复计算 | 缓存随长度线性增长，占显存 | 无限增长不设上限与淘汰 |\n| 流式输出 | 感知延迟显著下降 | 需处理增量编码与断连重放 | 直接按字节切分多字节字符 |\n\n适用边界：当模型小到一次前向可以忽略、或请求完全离线且无并发时，复杂编排带来的收益有限，反而增加工程复杂度。反过来，只要存在并发请求与在线 SLO，流水线就是必须先画清楚的那张图。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**两阶段的算子差异**：本课的 T_prefill 与 T_decode 只是黑盒耗时，[预填充与解码](course:prefill-and-decode) 会展开为算术强度与带宽模型，解释为什么二者分别受算力与显存带宽约束。\n\n**状态从哪里来**：Decode 循环每步读取的增量状态就是 [KV 缓存](course:kv-cache)，它把平方级重算降为线性增长，同时成为显存的主要变量。\n\n**指标如何定义**：排队与预填充共同决定 [首 Token 延迟](course:ttft)，该课程给出 SLO 分解与压测口径；本课只把它当作账本中的一项。\n\n**为何必须串行**：逐步生成的因果约束来自 [自回归生成](course:autoregressive-generation)，注意力掩码与位置递推在那里推导，本课不重复。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：用上节脚本复现时间账本，并验证调度排队对 TTFT 的影响。\n\n步骤：1) 把脚本保存为 pipeline_ledger.py 并用 python 运行，记录三种输入长度的 TTFT 与 TPOT；2) 固定 prompt_tokens=512，把 decode_ms 从 25 改成 50，观察 TPOT 与总耗时变化而 TTFT 不变；3) 加入 queue_ms 随并发请求数线性增长的项，模拟排队，画出 TTFT 从 200 ms 升至 1 s 的临界并发。\n\n预期观察：TPOT 与输入长度无关，只与单步解码与流式开销相关；TTFT 对排队与输入长度都敏感；总耗时主要由 N_out × T_decode 主导。\n\n思考题一：若把输出长度从 128 增加到 1024，TTFT 变化吗？提示：回到公式，看 N_out 出现在哪一项。思考题二：为什么 stream_ms 计入 TPOT 却几乎不影响 TTFT？自检要点是反分词按 Token 发生，首 Token 也会经过一次。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：一次请求中模型被调用了多少次？\n考察点：是否理解预填充与逐步解码的分解。回答要点：1 次预填充加 N_out 次（或 N_out−1 次，取决于首 Token 是否计入）单步解码；关键在于每步只新增一个位置，并复用此前状态。\n\n### 问题二：TTFT 与 TPOT 分别由哪些因素决定？\n考察点：指标分解与瓶颈定位。回答要点：TTFT 由排队、分词、预填充、首次采样与传输决定，对输入长度敏感；TPOT 由单步解码、状态读取与流式开销决定，对输入长度弱敏感但随并发与缓存增长而恶化。\n\n### 问题三：请求级批处理为什么会造成 GPU 空转？\n考察点：调度粒度。回答要点：批次生命周期绑定最慢请求，短请求完成后槽位无法释放；应改为迭代级调度，每一步重新组批，并配合状态管理处理抢占与恢复。\n\n### 问题四：流式接口在中文输出上有哪些坑？\n考察点：工程细节。回答要点：增量 Token 可能落在多字节字符中间，需要缓冲到完整码点再发送；还要处理断连重放、停止条件触发后的收尾、以及结构化输出的增量可解析性。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 Orca 论文，把迭代级调度的动机与调度器设计弄明白，这是本课架构节的直接来源；它给出的实验结果还能用来核对第 7 节关于批次尾部的判断。\n\n接着读《Efficiently Scaling Transformer Inference》，重点看它如何把批处理、分区与状态缓存写成解析性能模型，用其中的公式替换本课第 3 节的简化线性假设，你会得到更贴近硬件的 T_prefill 与 T_decode 估算。\n\n最后查 vLLM 官方文档，把调度、显存与流式相关的配置项与前面的组件一一对应。文档版本会更新，涉及具体参数名与默认值时以当前官方页面为准；涉及模型规格与硬件代际的数字，请核对最新官方资料后再引用。"
+        }
+      ],
+      "related_courses": [
+        "prefill-and-decode",
+        "kv-cache",
+        "ttft",
+        "autoregressive-generation"
+      ],
+      "references": [
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "OSDI 2022 论文，提出迭代级调度，重点读调度器设计与实验结果。"
+        },
+        {
+          "title": "Efficiently Scaling Transformer Inference",
+          "url": "https://arxiv.org/abs/2211.05102",
+          "kind": "paper",
+          "note": "MLSys 2023 论文，给出推理批处理、张量并行与 KV 缓存的解析性能模型，重点读第 3 节推导。"
+        },
+        {
+          "title": "vLLM Documentation",
+          "url": "https://docs.vllm.ai/en/latest/",
+          "kind": "docs",
+          "note": "vLLM 官方文档，重点查 serving 参数、调度与显存相关配置项。"
+        }
+      ]
+    },
+    {
+      "id": "prefill-and-decode",
+      "title": "Prefill & Decode",
+      "title_zh": "预填充与解码",
+      "module_id": "inference-optimization",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "inference-pipeline"
+      ],
+      "tags": [
+        "预填充",
+        "解码",
+        "算术强度",
+        "Roofline",
+        "chunked prefill"
+      ],
+      "summary": "把一次生成拆成计算受限的预填充与带宽受限的解码两个阶段，推导二者的张量形状、复杂度与算术强度，并用可运行的性能模型解释 TTFT 与 TPOT 的冲突及分块预填充如何缓解它。",
+      "learning_objectives": [
+        "写出预填充与解码的张量形状、FLOPs 与显存读写量",
+        "用算术强度和 Roofline 判断两个阶段各自的瓶颈",
+        "解释两阶段混跑时的生成停顿与 SLO 冲突",
+        "用可运行脚本复现分块预填充与解码搭便车的迭代调度"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 两阶段的定义\n一次自回归生成包含两个行为完全不同的阶段。预填充（Prefill）把长度 n 的完整提示一次性送入模型：所有 n 个位置在各层并行计算，得到第一个输出 Token 的 logits，同时写出这 n 个位置的键与值。解码（Decode）则每次只送入 1 个新位置，读取此前全部位置的键与值，产生下一个 Token。\n\n张量形状最能说明差异。设隐藏维度 d_model = 4096、层数 L = 32、注意力头数 h = 32、KV 头数 h_kv = 8、head_dim = 128、FP16（2 字节）。预填充时一层的输入是 [batch, n, d_model]，注意力分数是 [batch, h, n, n]；解码时输入是 [batch, 1, d_model]，注意力分数退化为 [batch, h, 1, n+kv_len]。同一个算子，一个在做矩阵乘矩阵，一个在做矩阵乘向量。\n\n一个带数字的定量例子：每 Token 的 KV 状态为 2 × L × h_kv × head_dim × 2 字节 = 2 × 32 × 8 × 128 × 2 = 131072 字节，即 128 KiB。若上下文走到 4096 Token，单请求 KV 就是 512 MiB；批量 64 时达到 32 GiB。这个数字解释了为何解码阶段会被显存带宽而不是算力卡住，也解释了 [KV 缓存](course:kv-cache) 为何是显存账本的主角。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 阶段差异带来的痛点\n把所有请求不加区分地混在一起跑，会遇到两类失败。第一类是生成停顿（generation stall）：调度器决定插入一个新请求的长预填充时，同批次所有正在解码的请求必须等待这次大矩阵乘完成，TPOT 出现尖刺。输入越长、并发越高，尖刺越频繁。\n\n第二类是 SLO 冲突。在线聊天要求 TTFT 与 TPOT 同时达标；但压低 TTFT 倾向于让预填充独占算力、加大并行度，压低 TPOT 又要求解码步不被打断。若用同一个 GPU 池服务两阶段，二者的资源需求曲线并不重合：预填充在输入达到某个长度后算力饱和，解码则几乎总是受限于读权重与读 KV 的带宽。\n\n还有一个容易被忽略的约束：预填充阶段的中间激活随 n 线性甚至平方增长（注意力分数 [h, n, n]），而解码阶段的激活只需 1 个位置。若按最大预填充长度预留激活显存，就会挤占可用于 KV 与批次的余量。这些痛点催生了分块预填充、迭代级调度以及最终的阶段分离部署。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 复杂度、算术强度与 Roofline\n用 P 表示模型参数量，n 表示提示长度，m 表示已生成的 Token 数，B 表示显存带宽（字节/秒），C 表示峰值算力（FLOP/秒），b 表示每参数字节数。一次矩阵乘向量大约需要 2P FLOPs 并读取 2P 字节权重。\n\n```math\n\\begin{aligned} &Prefill_FLOPs \\approx  2 \\times  n \\times  P        (n \\text{个位置共享同一份权重)} &Prefill_bytes \\approx  2P + n \\times  d_model \\times  L \\times  b   (\\text{权重}+ \\text{激活}/\\text{状态写出)} &Decode_FLOPs_per_step \\approx  2 \\times  P &Decode_bytes_per_step \\approx  2P + 2 \\times  L \\times  h_kv \\times  head_dim \\times  (n + m) \\times  b \\times  batch \\end{aligned}\n```\n\n逐符号解释：第一行说明预填充把 n 个位置打包成一次矩阵乘矩阵，FLOPs 随 n 线性放大；第二行的激活项来自每层中间结果；第三行的 2P 是一次矩阵乘向量；第四行的第二项是所有已缓存位置的 K/V 读取，随 (n+m) 与 batch 线性增长。直觉是：预填充用同一份权重服务很多位置，解码用很多权重服务一个位置。\n\n算术强度定义为每读一字节所做的运算量：\n\n```math\n\\begin{aligned} &AI = FLOPs / bytes &AI_prefill \\approx  (2 \\times  n \\times  P) / (2P + \\text{激活写)}\\to  \\text{约}O(n) &AI_decode \\approx  (2 \\times  P \\times  batch) / (2P + KV_bytes) \\to  \\text{约}O(batch) \\end{aligned}\n```\n\nAI 的单位是 FLOP/byte；C 与 B 的比值 C/B 是硬件的脊点（ridge point）。当 AI 小于 C/B 时处于带宽受限区，耗时约等于 bytes / B；大于时处于算力受限区，耗时约等于 FLOPs / C。数值例子：取 P = 7e9、b = 2、C = 100 TFLOP/s、B = 2 TB/s，脊点为 50 FLOP/byte。单个请求解码的 AI ≈ 1，远低于脊点，耗时 ≈ 14 GB / 2 TB/s ≈ 7 ms（不含 KV 与内核开销）；预填充 n = 512 时 AI ≈ 512，远高于脊点，耗时 ≈ 2 × 512 × 7e9 / 100e12 ≈ 72 ms。二者相差一个数量级的成因，比绝对数值更重要：具体硬件规格请以最新官方资料核对。\n\n状态变化也要写清楚：预填充结束时的状态是形状 [L, 2, batch, h_kv, n, head_dim] 的 KV 块；每步解码把新位置的 K/V 追加到该块末尾，长度从 n+m 变为 n+m+1，其余位置只读不写。这正是 [算力与 Roofline 模型](course:flops-and-roofline) 在推理场景的具体实例。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 架构与数据流\n```diagram\n请求队列 ──▶ 阶段判定 ──┬──▶ Prefill 引擎(算力受限 / 大 GEMM)\n                        │            │ 写出初始 KV 块\n                        │            ▼\n                        │     首个 logits ──▶ 采样 ──▶ Token₁\n                        │            │\n                        │            ▼\n                        └──▶ Decode 引擎(带宽受限 / GEMV + KV 读)\n                                     │  每步追加 1 行 K/V\n                                     ▼\n                        迭代调度器 ◀── 批次成员重选 / 抢占恢复\n                                     │\n                                     └──▶ 流式输出 + 停止判定\n```\n\n组件职责：阶段判定依据请求是否已有 KV 状态；Prefill 引擎追求大矩阵乘效率；Decode 引擎追求批量读取权重的复用；迭代调度器每一步重选批次成员，是 [连续批处理](course:continuous-batching) 的执行点。分块预填充把长 n 切成固定大小的 chunk，使 Prefill 引擎的每次调用时长可控，从而允许解码步插在 chunk 之间。\n\n时序上，若不做分块，一个 4096 Token 的预填充会让同批次 32 个解码请求一起停顿约数十毫秒；切成 512 Token 的 8 个 chunk 后，停顿被摊成 8 次更短的等待，TPOT 尾部显著改善，代价是 KV 需要按 chunk 增量写出、部分权重被重复读取。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 两段可复现实现\n第一段是纯标准库的两阶段 Roofline 估算器，把上一节的公式变成可改参数的脚本。\n\n```python\n# 两阶段性能模型；参数为量级假设，不代表任何具体型号\nP = 7e9            # 参数量\nb = 2              # 每参数字节 (FP16)\nC = 100e12         # 峰值算力 FLOP/s\nB = 2e12           # 显存带宽 byte/s\nL, h_kv, hd = 32, 8, 128\nkv_bytes_per_tok = 2 * L * h_kv * hd * b\n\ndef prefill_ms(n):\n    flops = 2 * n * P\n    bytes_ = 2 * P + n * 4096 * L * b\n    return max(flops / C, bytes_ / B) * 1000\n\ndef decode_ms(n, m, batch=1):\n    flops = 2 * P * batch\n    bytes_ = 2 * P + kv_bytes_per_tok * (n + m) * batch\n    return max(flops / C, bytes_ / B) * 1000\n\nif __name__ == '__main__':\n    print('ridge FLOP/byte =', C / B)\n    for n in (128, 512, 2048):\n        print('n=', n, 'prefill_ms=%.2f' % prefill_ms(n),\n              'decode_ms=%.2f' % decode_ms(n, 0))\n    for batch in (1, 16, 64):\n        print('batch=', batch, 'decode_ms=%.2f' % decode_ms(512, 128, batch))\n```\n\n预期结果：脊点约 50 FLOP/byte；n=128/512/2048 的预填充耗时约 17.9/71.7/286.8 ms，近似线性；单请求解码约 7.0 ms；batch 从 1 增到 64 时，解码耗时因 KV 读取放大而从约 7.0 ms 增长到约 9.7 ms，但每 Token 的摊薄成本骤降。这个对比就是解码阶段靠组批换吞吐的依据。\n\n第二段模拟分块预填充与解码搭便车的迭代调度，展示状态变化与停顿次数。\n\n```python\n# 示意伪代码：迭代级调度器，chunk 内搭便车 decode 步\ndef schedule(new_request_len=4096, chunk=512, decoders=32,\n             chunk_ms=9.0, decode_step_ms=7.0):\n    remaining, steps, stalls, prefill_done = new_request_len, 0, 0, 0\n    while remaining > 0:\n        take = min(chunk, remaining)\n        steps += 1\n        stalls += 1                 # 该迭代内解码请求等待一个 chunk\n        remaining -= take\n        prefill_done += take\n        # 同一迭代把 decode 步搭在 chunk 之后，共享权重读取\n        step_ms = chunk_ms + decode_step_ms\n    return dict(iterations=steps, stalls=stalls,\n               max_stall_ms=chunk_ms, prefill_tokens=prefill_done,\n               decoders=decoders, iter_ms=step_ms)\n\nif __name__ == '__main__':\n    for ck in (4096, 1024, 512, 256):\n        print('chunk=', ck, schedule(chunk=ck))\n```\n\n预期结果：chunk 从 4096 降到 256，迭代数由 1 升到 16，单次最长停顿由一次大预填充的数十毫秒降为每次约 9 ms，而总预填充 Token 数恒为 4096、解码请求数恒为 32。观察重点是：切块不减少总计算量，只改变停顿的分布与 KV 写出的次数。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**长文档 RAG 与摘要**：输入常达数千 Token、输出仅数百。配置上启用分块预填充并把 chunk 设为 512 或 1024，让 TTFT 与已有解码请求的 TPOT 同时可控；权重会被重复读取，所以用较大 chunk 换取算术效率，而不是无限制切小。\n\n**实时对话**：输入短、对 TPOT 尾部敏感。可给预填充设独立配额，限制单个迭代内预填充 Token 总量，超出则排队；这样 [首 Token 延迟](course:ttft) 略升，但生成的流畅度稳定。\n\n**大规模离线推理**：无在线 SLO 时不必分块，直接让长预填充跑满算力，并用大批次解码摊薄权重读取；监控指标从 TPOT 尾部转为总吞吐与 GPU 利用率。若两阶段干扰仍严重，则考虑把两阶段放到不同实例上，即阶段分离部署。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 手段 | 收益 | 代价 | 适用边界 |\n|---|---|---|---|\n| 阶段显式区分 | 可分别优化 TTFT 与 TPOT | 调度器复杂度上升 | 有并发与 SLO 的在线服务 |\n| 分块预填充 | 削平生成停顿尖刺 | 权重重复读取、KV 分次写出 | 长输入与解码混跑 |\n| 解码组批 | 摊薄 2P 权重读取 | KV 读取随 batch 增长 | 带宽受限区，非算力受限区 |\n| 阶段分离部署 | 两阶段各自选并行策略 | 需跨实例搬运 KV 状态 | 集群规模足够大时 |\n\n常见误用：把 Roofline 的脊点当成固定常数，忽略不同精度与内核实现会改变有效 C 与 B；把分块 chunk 一律设为 256，导致权重重复读取成本超过停顿收益；用平均 TPOT 评估体验，掩盖 P99 尖刺。另一个边界是：当 batch 足够大、AI_decode 接近或超过脊点时，解码会转为算力受限，上述带宽结论不再成立。\n\n> **研究状态：** 分块预填充的 chunk 大小、两阶段配比与分离部署的收益高度依赖模型规模、硬件代际与请求分布，公开论文给出的加速比是在特定负载下测得的，属于工程实证而非普适定律；迁移到自己的环境前应重新压测。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**状态载体**：本课的 KV 块形状与字节数公式来自 [KV 缓存](course:kv-cache)，该课专门讨论缓存布局、共享 KV 头与淘汰策略；本课只把它作为解码读取量的一项。\n\n**调度机制**：迭代级调度与批次成员重选的完整设计在 [连续批处理](course:continuous-batching) 中展开，包括抢占、恢复与公平性；本课关注它对两阶段停顿的影响。\n\n**指标口径**：TTFT 的 SLO 分解与压测方法见 [首 Token 延迟](course:ttft)，本课仅用 T_queue + T_prefill 表示它。\n\n**模型工具**：AI 与脊点的一般形式、以及如何在实测中定位瓶颈，属于 [算力与 Roofline 模型](course:flops-and-roofline)；本课把该工具应用到两个具体阶段。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：复现 Roofline 估算器与分块调度模拟，找到 chunk 大小的拐点。\n\n步骤：1) 运行第一段脚本，记录 n=128/512/2048 的预填充耗时与脊点；2) 把 B 减半模拟带宽更低的设备，观察解码耗时近似翻倍而预填充几乎不变；3) 运行第二段脚本，把 chunk 从 4096 逐步降到 128，记录迭代数、最长停顿与 iterations × iter_ms 的总完成时间；4) 结合两段结果讨论总计算量与停顿分布的折中。\n\n预期观察：B 减半只显著影响解码；chunk 变小使停顿尖刺变短，但迭代数上升、总完成时间先降后升，存在拐点。\n\n思考题一：为什么增大 batch 能提升吞吐却可能抬高单请求的 TPOT？提示：分别看权重读取的摊薄与 KV 读取的线性增长。思考题二：若把模型换成 4-bit 权重，哪些项会变？自检要点是 2P 变成 0.5P，而 KV 与激活的字节数未必同步下降。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：为什么预填充是算力受限而解码是带宽受限？\n考察点：算术强度与张量形状。回答要点：预填充是 [n, d] × [d, d] 的矩阵乘矩阵，n 个位置共享一次权重读取，AI 约为 O(n)；解码是 [1, d] × [d, d] 的矩阵乘向量，每步必须完整读一遍权重，AI 约为 O(batch) 且远低于脊点。\n\n### 问题二：长请求的预填充为什么会打断其他请求的生成？\n考察点：批次同步与生成停顿。回答要点：同一迭代内的算子必须集体完成，长 GEMM 使所有解码步等待；可用分块预填充把停顿摊薄，或用独立资源池隔离两阶段。\n\n### 问题三：写出单请求每 Token 的 KV 字节数并估算 4096 上下文的占用。\n考察点：资源账本。回答要点：2 × L × h_kv × head_dim × bytes；代入 32/8/128/2 得 128 KiB/Token，4096 Token 为 512 MiB；进一步说明 GQA 通过减少 h_kv 降低该值。\n\n### 问题四：分块预填充的代价是什么，何时不该用？\n考察点：权衡与边界。回答要点：权重重复读取、KV 分次写出、调度次数增加；当输入很短、无并发解码请求或纯离线吞吐优先时，整段预填充效率更高。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n建议按「调度 → 模型 → 分块 → 权衡 → 分离」的顺序读。先读 Orca 建立迭代级调度的框架，理解为什么批次可以在每一步重选；再读《Efficiently Scaling Transformer Inference》，用它给出的解析模型替换本课第 3 节的简化假设，重点核对批处理与分区部分的推导。\n\n接着读 SARATHI，重点看 chunked prefill 与 piggyback decode 的动机，它直接对应第 5 节的第二段模拟；再读 Sarathi-Serve，关注无停顿批处理如何把吞吐-延迟权衡写成 SLO 约束，并对照第 7 节的表格检查哪些结论有实验支持。\n\n最后读 DistServe，把两阶段差异推到极端：不同实例、不同并行策略与 KV 传输开销。读它时回到第 3 节的字节数公式，估算搬运 512 MiB 量级状态是否划算。\n\n> **研究状态：** 上述论文报告的加速比与最优 chunk 配置依赖各自的模型、硬件与负载；引用具体数字时应回查原文实验条件，涉及型号与规格的信息以最新官方资料为准。"
+        }
+      ],
+      "related_courses": [
+        "kv-cache",
+        "continuous-batching",
+        "ttft",
+        "flops-and-roofline"
+      ],
+      "references": [
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "OSDI 2022 论文，提出迭代级调度，重点读调度器设计与实验结果。"
+        },
+        {
+          "title": "Efficiently Scaling Transformer Inference",
+          "url": "https://arxiv.org/abs/2211.05102",
+          "kind": "paper",
+          "note": "MLSys 2023 论文，给出推理批处理、张量并行与 KV 缓存的解析性能模型，重点读第 3 节推导。"
+        },
+        {
+          "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+          "url": "https://arxiv.org/abs/2308.16369",
+          "kind": "paper",
+          "note": "提出分块预填充与解码搭便车，重点读 chunked prefill 的动机与算力利用分析。"
+        },
+        {
+          "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+          "url": "https://arxiv.org/abs/2403.02310",
+          "kind": "paper",
+          "note": "提出无停顿批处理与 SLO 权衡，重点读 stall-free batching 与吞吐-延迟实验。"
+        },
+        {
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://arxiv.org/abs/2401.09670",
+          "kind": "paper",
+          "note": "提出预填充与解码分离部署，重点读 goodput 定义、并行策略搜索与 KV 传输开销。"
+        }
+      ]
+    },
+    {
+      "id": "kv-cache",
+      "title": "KV Cache",
+      "title_zh": "KV 缓存",
+      "module_id": "inference-optimization",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 40,
+      "prerequisites": [
+        "prefill-and-decode"
+      ],
+      "tags": [
+        "KV 缓存",
+        "自回归",
+        "GQA",
+        "显存账本"
+      ],
+      "summary": "理解 KV 缓存如何用空间换掉自回归解码中的平方级重算，写出缓存的张量形状、字节数与复杂度推导，并用一个可运行账本量化它对显存容量和带宽的双重压力。",
+      "learning_objectives": [
+        "推导无缓存与有缓存两种解码方式的注意力计算量差异",
+        "写出 KV 缓存的张量形状与每 Token 字节数公式",
+        "解释 MQA / GQA 如何改变缓存体积与质量权衡",
+        "用可运行脚本估算给定上下文长度与并发下的缓存占用"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 缓存的是什么\nKV 缓存（KV Cache）是解码过程中保存的每个历史位置在各注意力层计算出的键向量 K 与值向量 V。它属于单次请求的状态，不是模型参数：请求结束即释放，请求之间默认不共享。形状可写为 [L, 2, batch, h_kv, s, head_dim]，其中 L 是层数，2 表示 K 与 V 两份，h_kv 是 KV 头数，s 是当前序列长度，head_dim 是每头维度。\n\n一个具体数字：L=32、h_kv=8、head_dim=128、FP16 时，每 Token 缓存为 2 × 32 × 8 × 128 × 2 = 131072 字节，即 128 KiB。上下文 4096 时单请求占 512 MiB；若 h_kv 提升到 32（标准多头注意力），同样条件下变成 2 GiB。这个 4 倍差距就是 GQA 的主要动机。\n\n边界说明：本课关注缓存为何存在、如何增长与如何压缩；缓存的物理分页与淘汰由 [分页注意力](course:paged-attention) 负责，跨请求的前缀复用由 [前缀缓存](course:prefix-caching) 负责。注意力的完整公式推导在 [自注意力](course:self-attention) 中，本课只引用其因果形式。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 重复计算从哪里来\n自回归第 t 步需要计算新位置与全部历史位置的注意力。若不缓存，每层都要为 [1, n+t−1] 这整段历史重新投影出 K 与 V，于是第 t 步的代价随 t 线性增长，生成 m 个 Token 的总投影代价约为 O(m·n + m²)，注意力分数本身也是平方级。\n\n数值上，n=2048、m=512 时，朴素实现相当于反复投影约 512 × 2048 + 512×512/2 ≈ 118 万个位置（每层），而缓存方案只需投影 2048 + 512 = 2560 个位置（每层），相差两个数量级以上。\n\n第二个痛点更隐蔽：即使算力充足，解码每步仍要读一遍权重，若再叠加历史重算，内核会从带宽受限进一步退化为算力与带宽双重受限。第三个痛点是工程上的：状态必须以可追加的连续布局存在，否则每步都要重新分配与拷贝张量，产生大量碎片与同步开销。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 递推形式与复杂度推导\n因果注意力的第 t 步可以写成只依赖当前查询与历史键值的形式：\n\n```math\n\\begin{aligned} &q_t = W_Q \\cdot  x_t,  k_t = W_K \\cdot  x_t,  v_t = W_V \\cdot  x_t &K_t = \\operatorname{concat}(K_{t-1}, k_t),  V_t = \\operatorname{concat}(V_{t-1}, v_t) &o_t = \\operatorname{softmax}(q_t \\cdot  K_t^T / \\\\operatorname{sqrt}{head_dim}) \\cdot  V_t \\end{aligned}\n```\n\n符号解释：x_t 是第 t 个位置的隐藏状态，形状 [d_model]；W_Q/W_K/W_V 是投影矩阵；q_t、k_t、v_t 形状均为 [h_kv, head_dim]（按头展开）；K_t、V_t 形状为 [h_kv, t, head_dim]，随 t 追加一行；√head_dim 是缩放因子，防止点积方差随维度增大而使 softmax 饱和；o_t 是该位置注意力输出。直觉是：历史位置的 k 与 v 一旦算出就不再改变，因为因果掩码使它们不依赖未来位置。\n\n由此得到每层的计算量对比（n 为提示长度、m 为生成长度）：\n\n```math\n\\begin{aligned} &NoCache_proj \\approx  (m \\times  n + m²/2) \\times  d_model \\times  h_kv \\times  head_dim &Cache_proj   \\approx  (n + m) \\times  d_model \\times  h_kv \\times  head_dim &Cache_attn   \\approx  \\sum _{t=1..m} (n + t) \\times  h \\times  head_dim \\approx  O(m\\cdot n + m²) \\end{aligned}\n```\n\n第一行是重复投影历史位置的浪费；第二行是每个位置只投影一次；第三行说明注意力分数仍是 O(m·n + m²)，缓存并没有消掉这部分，它消掉的是历史 K/V 的重算与重读。数值例子：n=2048、m=512 时，Cache_proj 与 NoCache_proj 的比值约为 2560 / 118 万 ≈ 0.002。\n\n缓存体积的推导同样重要：\n\n```math\n\\begin{aligned} &KV_bytes = 2 \\times  L \\times  h_kv \\times  head_dim \\times  s \\times  batch \\times  bytes_per_elem &KV_bytes_per_step = 2 \\times  L \\times  h_kv \\times  head_dim \\times  batch \\times  bytes_per_elem \\end{aligned}\n```\n\n这里 s 为当前长度，bytes_per_elem 为元素字节数（FP16 为 2）。第一式是总占用，第二式是每步新增量（与 s 无关），说明缓存随长度线性增长而每步写入恒定。读侧则是每步读完整 K_t、V_t，字节数随 s 线性增长，因此 [显存带宽](course:memory-bandwidth) 成为长上下文解码的主要瓶颈。\n\n减少体积的结构性办法是共享 KV 头：MQA 令 h_kv = 1，GQA 令 h_kv 为 h 的一个小因子（如 8）。相对 MHA，GQA 把上式中的 h_kv 缩小为 1/4，缓存与每步读取量同步下降，代价是表达能力的损失需要通过训练或转换来补偿。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 状态布局与数据流\n```diagram\nPrefill: [batch, n, d_model] ──▶ 逐层投影 ──▶ K/V 初始块 [L,2,B,h_kv,n,hd]\n                                                  │\n                                                  ▼\n                                         缓存分配器(预留槽位)\n                                                  │\nDecode 步 t: x_t ──▶ q_t,k_t,v_t ──▶ 追加一行到 K/V 块\n                                  │            │\n                                  │            ▼\n                                  │     读取全长 K_t,V_t\n                                  │            │\n                                  ▼            ▼\n                          因果注意力核 ◀── o_t ──▶ 下一层\n                                  │\n                                  └──▶ 采样 / 停止判定 / Token_t\n```\n\n组件职责：缓存分配器负责预分配与追加位置，避免每步整块拷贝；因果注意力核同时承担读全长状态与算缩放点积；采样与停止判定属于运行时状态。时序上每步严格按「投影 → 追加 → 读全长 → 计算 → 采样」进行，任何一步的读带宽不足都会直接拉长 TPOT。\n\n需要强调的状态变化：Prefill 末尾 s = n，第 t 步后 s = n + t；缓存内容只追加不修改，因此可以被多个请求以只读方式共享同一前缀，这构成了前缀复用的基础。释放发生在请求结束、被抢占或达到长度上限时。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的缓存账本\n第一段脚本把上一节的公式变成可改参数的账本；第二段用纯标准库模拟追加式缓存与平方级重算的计算量差异。\n\n```python\ndef kv_bytes(s, batch=1, layers=32, kv_heads=8, head_dim=128, elem=2):\n    return 2 * layers * kv_heads * head_dim * s * batch * elem\n\ndef capacity(max_kv_gib=40, weight_gib=14, **kw):\n    free = (max_kv_gib - weight_gib) * (1024 ** 3)\n    per_tok = kv_bytes(1, **kw)\n    return int(free // per_tok)  # 所有请求可共享的总 Token 槽位\n\nif __name__ == '__main__':\n    for s in (512, 2048, 4096, 32768):\n        print('s=', s, 'MiB=%.1f' % (kv_bytes(s) / 1024 ** 2))\n    for h in (1, 8, 32):\n        print('kv_heads=', h, 'total_slots=', capacity(kv_heads=h))\n```\n\n预期结果：s=512/2048/4096/32768 时单请求缓存约 64/256/512/4096 MiB；在 40 GiB 显存、14 GiB 权重的假设下，总槽位约为 h_kv=1 时 1703936 个 Token、8 时 212992 个、32 时 53248 个。数量级说明：可容纳的上下文总量与 h_kv 成反比。\n\n```python\n# 示意伪代码：统计两种策略每层投影的位置数（不执行真实张量运算）\ndef work(n, m, cached=True):\n    projected = 0\n    if cached:\n        projected = n + m               # 每个位置只投影一次\n        scores = sum(n + t for t in range(1, m + 1))\n    else:\n        for t in range(m):\n            projected += n + t          # 每步重算全部历史\n        scores = sum(n + t for t in range(1, m + 1))\n    return projected, scores\n\nif __name__ == '__main__':\n    for n, m in ((512, 128), (2048, 512), (8192, 1024)):\n        c, s = work(n, m, True)\n        nc, _ = work(n, m, False)\n        print('n=%d m=%d proj=%d no_cache=%d ratio=%.1fx scores=%d'\n              % (n, m, c, nc, nc / c, s))\n```\n\n预期结果：n=2048、m=512 时 cached 投影 2560 个位置、no_cache 约 1179648 个，比例约 460 倍；n=8192、m=1024 时比例升至约 3400 倍。注意力分数计数在两种策略下相同，印证缓存只消除重算与重读，不改变注意力的平方复杂度。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类实际配置\n**长上下文对话**：优先选择 GQA/MQA 架构的模型，并把并发数按 KV 字节数反推；监控 [显存占用](course:vram-usage) 中的缓存项而不是只看权重。上下文 32K 时单请求 4 GiB 的账本意味着并发数必须严格受限。\n\n**共享系统提示的服务**：把长系统提示与 few-shot 示例放在所有请求的最前面，使缓存前缀一致，交由 [前缀缓存](course:prefix-caching) 复用；布局上要求前缀逐 Token 完全一致，包括不可见的分隔符。\n\n**高吞吐批服务**：用分页式块表管理缓存，避免为每个请求按最大长度预留连续显存；配合迭代级调度，让释放的槽位立刻被新请求使用。配置重点是块大小与抢占策略，而非单请求长度上限。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 计算量 | 消掉历史 K/V 的平方级重算 | 注意力分数仍是 O(m·n + m²) | 宣称缓存把解码变成线性 |\n| 显存 | 状态可追加、可共享前缀 | 随长度与 batch 线性增长 | 按最大上下文为每个请求预留 |\n| 带宽 | 权重每步仍只读一次 | 全长 K/V 每步必读，长上下文更慢 | 只优化算力忽略带宽 |\n| 结构压缩 | MQA/GQA 显著减小体积 | 需训练或转换补偿质量损失 | 直接改 h_kv 而不改权重 |\n\n适用边界：短输出、极少并发时，缓存的管理开销可能超过收益；而在超长上下文下，缓存本身成为容量与带宽的主约束，此时应转向内核级优化（如分块注意力）与跨请求复用。另一个常见误用是把缓存当作永久存储：它是请求级状态，跨请求共享必须显式设计一致性与淘汰。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**物理管理**：[分页注意力](course:paged-attention) 把本课追加式连续布局改成块表映射，解决碎片与预留浪费，其字节数公式与本课一致但分配方式不同。\n\n**跨请求复用**：[前缀缓存](course:prefix-caching) 利用本课「历史内容只追加不修改」的性质，让相同前缀的 KV 块被多个请求只读共享。\n\n**容量账本**：缓存是 [显存占用](course:vram-usage) 的主要变量之一，该课把权重、激活、缓存与框架开销放进同一张表。\n\n**性能瓶颈**：每步读取全长 K/V 使解码受限于 [显存带宽](course:memory-bandwidth)，该课给出带宽与算术强度的通用分析方法。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：用账本脚本量化 h_kv、上下文长度与并发三者的耦合关系。\n\n步骤：1) 运行第一段脚本，记录 512 到 32768 长度的单请求缓存占用；2) 固定总槽位，计算在 s=4096 下 h_kv=1/8/32 分别能服务多少并发请求；3) 运行第二段脚本，把 m 从 128 翻倍到 1024，观察 no_cache/cached 比例如何变化；4) 把注意力分数计数单独画出来，确认它不随缓存策略改变。\n\n预期观察：并发数与 h_kv、s 都成反比；缓存策略对分数计数无影响；上下文越长，缓存收益越大，但显存与带宽压力也越大。\n\n思考题一：为什么 GQA 降低的是缓存字节数而不是每步的权重读取量？提示：对照两条公式，看 2P 出现在哪里。思考题二：若把 KV 也量化成 INT8，哪些项改变、哪些不变？自检要点是 bytes_per_elem 减半，形状与访问次数不变。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：KV 缓存消除了什么复杂度，没有消除什么？\n考察点：推导是否准确。回答要点：消除了历史 K/V 的重复投影与重读，把投影从 O(m·n + m²) 降为 O(n+m)；注意力分数仍需与全部历史位置计算，保持 O(m·n + m²)。\n\n### 问题二：给出每 Token 缓存字节数的公式并解释每个因子。\n考察点：资源账本。回答要点：2 × L × h_kv × head_dim × batch × bytes_per_elem；2 是 K/V 两份，L 是层数，h_kv 是 KV 头数，head_dim 是每头维度；再乘 s 与 batch 得总量。\n\n### 问题三：长上下文下为什么增大 batch 不一定提升吞吐？\n考察点：带宽与容量。回答要点：batch 增大摊薄权重读取，但每步 KV 读取随 batch 与 s 线性增长；若缓存占用逼近显存上限或带宽饱和，TPOT 会恶化甚至触发抢占。\n\n### 问题四：MQA、GQA 与 MHA 的取舍是什么？\n考察点：结构与质量。回答要点：h_kv 从 h 降到分组数再到 1，缓存与带宽线性下降；质量需通过训练或检查点转换补偿，GQA 是常见的折中点。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读《Attention Is All You Need》确认缩放点积注意力与因果掩码的定义，这是第 3 节递推形式的来源；不必重现推多头部分。\n\n再读 MQA 原论文《Fast Transformer Decoding》，重点关注它如何论证 KV 头共享对解码带宽与缓存的收益；接着读 GQA 论文，看从 MHA 检查点转换分组头的做法与质量-速度折中实验，用它核对第 7 节表格中关于结构压缩的说法。\n\n然后读 PagedAttention 论文的第 4 节，理解本课的追加式布局在真实服务中会遇到什么碎片问题；最后读《Efficiently Scaling Transformer Inference》，用它的解析模型把第 3 节的字节数公式接入完整性能估算。\n\n涉及具体模型层数、头数与硬件带宽的数字，请核对最新官方资料后再引用；本课的 32/8/128 是便于计算的量级假设。"
+        }
+      ],
+      "related_courses": [
+        "paged-attention",
+        "prefix-caching",
+        "vram-usage",
+        "memory-bandwidth"
+      ],
+      "references": [
+        {
+          "title": "Attention Is All You Need",
+          "url": "https://arxiv.org/abs/1706.03762",
+          "kind": "paper",
+          "note": "Transformer 原始论文，重点读缩放点积注意力定义与自回归掩码。"
+        },
+        {
+          "title": "Fast Transformer Decoding: One Write-Head is All You Need",
+          "url": "https://arxiv.org/abs/1911.02150",
+          "kind": "paper",
+          "note": "提出多查询注意力，重点读 KV 头共享带来的带宽与缓存收益分析。"
+        },
+        {
+          "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+          "url": "https://arxiv.org/abs/2305.13245",
+          "kind": "paper",
+          "note": "分组查询注意力，重点读 MHA 到 GQA 的转换与质量-速度折中实验。"
+        },
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "SOSP 2023 论文，提出 PagedAttention 与块表，重点读第 4 节内存管理和第 5 节调度与抢占。"
+        },
+        {
+          "title": "Efficiently Scaling Transformer Inference",
+          "url": "https://arxiv.org/abs/2211.05102",
+          "kind": "paper",
+          "note": "MLSys 2023 论文，给出推理批处理、张量并行与 KV 缓存的解析性能模型，重点读第 3 节推导。"
+        }
+      ]
+    },
+    {
+      "id": "prompt-caching",
+      "title": "Prompt Caching",
+      "title_zh": "提示词缓存",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 25,
+      "prerequisites": [
+        "kv-cache"
+      ],
+      "tags": [
+        "提示词缓存",
+        "API 计费",
+        "命中率",
+        "系统提示"
+      ],
+      "summary": "理解托管 API 层的提示词缓存：把长且稳定的前缀作为缓存断点，命中后跳过重复预填充并降低费用与首 Token 延迟，同时能用可运行脚本估算命中率对成本的影响。",
+      "learning_objectives": [
+        "区分提示词缓存与请求内的 KV 缓存",
+        "说明缓存断点、最小长度与精确前缀匹配规则",
+        "用命中率与计费折扣估算缓存带来的成本变化",
+        "识别缓存键污染、隔离与失效的常见风险"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义与层次\n提示词缓存（Prompt Caching）是推理服务在**请求之间**复用相同提示前缀的机制：把某段稳定文本（通常是系统提示、工具定义、few-shot 示例或长文档）标记为缓存断点，服务方把该前缀对应的已计算状态保存一段时间；后续请求若以完全相同的前缀开头，就跳过这段的预填充，只处理新增部分。\n\n它与 [KV 缓存](course:kv-cache) 处在不同层次：后者是单次请求内部随生成逐步追加的状态，前者是跨请求、由服务端管理的只读前缀状态。一个具体例子：某客服系统提示含 3000 Token，每天 10 万次请求；若前缀稳定，绝大多数请求都不必重新预填充这 3000 Token。\n\n边界：本课讨论面向使用者的 API 级缓存语义与成本模型；服务端如何用基数树或块哈希实现复用，属于 [前缀缓存](course:prefix-caching)。各家实现的最小缓存长度、断点数量、有效期与折扣口径不同，应查阅当前官方文档。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要跨请求复用\n在线服务的请求常常共享大量相同前缀：相同的系统提示、相同的工具 schema、相同的知识库文档。逐请求独立预填充意味着同一段文本每天被重复编码成百上千次，浪费的是算力而非带宽——预填充正是算力受限阶段。\n\n第二个痛点是尾延迟。长前缀的预填充时间直接进入 TTFT，重复劳动会让首 Token 延迟随提示长度线性增长。第三个是成本：输入 Token 通常按量计费，重复输入等于重复付费。若不做缓存，优化手段只剩缩短提示或降低并发，两者都会伤害效果或吞吐。\n\n失败模式也值得记住：把动态内容（时间戳、用户 ID、随机 few-shot 顺序）放在前缀里会导致命中率接近零；把缓存断点设在中途，前缀之后的任何改动都会浪费已缓存部分；共享租户之间若不做键隔离，还会出现数据与计费口径上的风险。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 匹配规则与成本模型\n核心规则是**精确前缀匹配**：缓存键由前缀 Token 序列（常含模型标识、断点位置、以及租户/组织维度）派生，只有从头开始逐 Token 相同才能命中。匹配粒度通常是固定大小的 Token 块，因此只有完整的块能被复用，尾部不足一块的部分不进缓存。\n\n```math\n\\begin{aligned} &T_ttft \\approx  T_queue + T_prefill(cached_len = 0) + T_prefill(new_len) &Cost \\approx  hit_rate \\times  (cached_len \\times  p_hit) + (total_input - hit_len) \\times  p_full &Savings = 1 - Cost_with_cache / (total_input \\times  p_full) \\end{aligned}\n```\n\n符号解释：cached_len 是命中的前缀长度，new_len 是本次新增输入；p_hit 是命中 Token 的单价（通常低于 p_full）；hit_rate 是请求中成功命中前缀的比例；hit_len 是平均命中长度。第一行说明 TTFT 只支付新增部分的预填充；第二行把费用拆成折扣的缓存读取与全价的新输入；第三行是相对节省比例。\n\n数值例子：设提示前缀 3000 Token、每次新增 200 Token、p_hit 为 p_full 的 0.1 倍、命中率 0.9、每天 10 万次请求。无缓存的输入量为 3.2 亿 Token；有缓存时平均费用约为 0.9 × 3000 × 0.1 + (3200 − 2700) = 270 + 500 = 770 个「全价等价 Token」，相对 3200 约节省 76%。这个估算只说明量级，具体折扣、最小长度与有效期以官方页面为准。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 缓存链路\n```diagram\n请求 ──▶ 组装提示(稳定前缀 + 动态后缀) ──▶ 指定缓存断点\n                                             │\n                                             ▼\n                          键计算(模型/租户/前缀块哈希)\n                                             │\n                          ┌──────────────────┴──────────────────┐\n                          ▼                                     ▼\n                     命中: 读取缓存状态                    未命中: 全量 Prefill\n                          │                                     │\n                          │                              写入新缓存块\n                          └──────────────┬──────────────────────┘\n                                         ▼\n                        仅对新增后缀做 Prefill ──▶ Decode ──▶ 流式返回\n```\n\n组件职责：提示组装方决定前缀是否稳定；断点标注决定哪些块进入缓存；键计算必须包含模型与租户维度以隔离；缓存存储负责有效期与淘汰；推理运行时把命中状态与新增后缀拼接后继续预填充。时序上命中路径省掉整段前缀前向，未命中路径额外承担一次写入。\n\n关键状态变化：缓存块是只读复用的，不随某次请求的生成内容改变；每次请求只在断点之前追加或复用，断点之后的后缀始终重新计算。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的命中率与成本账本\n下面用纯标准库实现一个带容量淘汰的前缀缓存，并输出命中率与费用估算。\n\n```python\nfrom collections import OrderedDict\n\nclass PrefixCache:\n    def __init__(self, capacity_blocks=32, block_tokens=128):\n        self.store = OrderedDict()\n        self.cap = capacity_blocks\n        self.block = block_tokens\n        self.hits = self.misses = 0\n\n    def lookup(self, key):\n        if key in self.store:\n            self.store.move_to_end(key)\n            self.hits += 1\n            return len(self.store[key])\n        self.misses += 1\n        return 0\n\n    def insert(self, key, blocks):\n        self.store[key] = blocks\n        self.store.move_to_end(key)\n        while len(self.store) > self.cap:\n            self.store.popitem(last=False)   # LRU 淘汰\n\ndef run(prefixes, p_hit_ratio=0.1):\n    c = PrefixCache(capacity_blocks=4)\n    cost = 0.0\n    for p in prefixes:\n        blocks = tuple(range(p // c.block))\n        key = ('model-A', blocks)\n        cached = c.lookup(key)\n        if not cached:\n            c.insert(key, blocks)\n        cached_tokens = cached * c.block\n        cost += cached_tokens * p_hit_ratio + (p - cached_tokens)\n    total = sum(prefixes)\n    return c.hits / (c.hits + c.misses), 1 - cost / total\n\nif __name__ == '__main__':\n    hot = [3000] * 90 + [3000 + i for i in range(10)]\n    mixed = [3000 if i % 3 == 0 else 3000 + i * 128 for i in range(100)]\n    for name, seq in (('hot', hot), ('mixed', mixed)):\n        hr, sv = run(seq)\n        print(name, 'hit_rate=%.2f' % hr, 'savings=%.2f' % sv)\n```\n\n预期结果：hot 序列命中率约 0.99、节省比例约 0.87；mixed 序列因前缀长度各异，命中率降到约 0.33、节省比例降到约 0.12。实验要点是：命中率由提示的稳定性而非缓存容量单独决定，容量不足只会进一步放大抖动。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类应用场景\n**长系统提示 + 工具定义**：把工具 schema、角色设定、输出格式规范整体放在前缀并设断点；动态部分只放用户当前输入。配置重点是保证前缀逐字节稳定，不要在前面插入时间戳或会话 ID。\n\n**文档问答与代码库问答**：把检索到的长文档作为缓存前缀，多个问题共享同一文档。权衡是文档一旦更新，旧缓存必须整体失效；通常把文档标识并入缓存键，并按 [缓存命中率](course:cache-hit-rate) 监控复用效果。\n\n**多轮对话**：把历史对话作为可增长的前缀，每轮只追加新内容。需要关注断点上限与最小长度约束，并在历史压缩或截断时接受命中率下降；成本收益应结合 [每 Token 成本](course:cost-per-token) 一起核算。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 延迟 | 命中后省去前缀预填充，TTFT 下降 | 首次请求仍需全量预填充 | 用平均 TTFT 掩盖冷启动 |\n| 成本 | 命中 Token 单价更低 | 缓存写入/存储也有开销 | 假设所有输入都打折 |\n| 命中条件 | 规则简单、可预测 | 必须精确前缀、受最小长度限制 | 把动态字段放在前缀开头 |\n| 数据隔离 | 键可含租户维度 | 需服务端正确实现隔离与淘汰 | 跨租户共用无标识的键 |\n\n适用边界：短提示、前缀高度动态或请求量很小时，收益可能低于标注断点与维护缓存的复杂度。另一边界是有效期：缓存会在一段时间后失效，跨时段的命中率不能按单时段测量外推。\n\n> **研究状态：** 各家服务的缓存最小长度、断点数量、有效期与折扣比例属于会变化的商业与工程参数，公开文档之间也不一致；本课只给成本模型与量级示例，具体数值请核对当前官方来源。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**实现层**：[前缀缓存](course:prefix-caching) 讲服务内部如何用块哈希与基数树自动复用前缀，本课则是使用者视角的断点与计费语义；二者共享「只读前缀」这一前提。\n\n**状态层**：被复用的具体对象是 [KV 缓存](course:kv-cache) 中的历史 K/V 块，本课不展开其形状与字节数公式。\n\n**度量层**：[缓存命中率](course:cache-hit-rate) 给出命中率、命中长度与收益的分解口径，可直接用于核对本课第 5 节脚本的输出。\n\n**成本层**：[每 Token 成本](course:cost-per-token) 把命中折扣、输出 Token 与硬件折旧放进统一账本，适合评估是否值得为缓存重构提示结构。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：用第 5 节脚本观察提示稳定性、缓存容量与节省比例的关系。\n\n步骤：1) 运行脚本，记录 hot 与 mixed 的命中率和节省比例；2) 把 capacity_blocks 从 4 降到 1，观察 hot 是否仍稳定、mixed 是否进一步恶化；3) 修改 mixed 使动态字段追加在末尾而不是改变前缀，比较命中率；4) 把 p_hit_ratio 从 0.1 改到 0.5，记录节省比例的变化幅度。\n\n预期观察：把动态内容移出前缀能显著提高命中率；容量不足会放大不稳定前缀的抖动；折扣越弱，缓存的成本收益越依赖命中率。\n\n思考题一：为什么按块对齐会影响命中长度？提示：不足一块的尾部不进入缓存键。思考题二：命中率相同但命中长度不同，收益一样吗？自检要点是成本公式中命中长度与单价相乘，而非只数命中次数。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：提示词缓存与 KV 缓存有什么区别？\n考察点：层次划分。回答要点：KV 缓存是单请求内部逐步追加的状态；提示词缓存是跨请求、由服务端管理的只读前缀状态，前者保证单次生成不重算，后者保证多次请求不重复预填充。\n\n### 问题二：为什么命中要求精确前缀匹配？\n考察点：状态可复用性。回答要点：Transformer 逐位置计算，前缀任一位置改变会使后续所有位置的表示变化，缓存的 K/V 不再有效；因此通常按 Token 块哈希，只复用完整相同的块。\n\n### 问题三：如何设计一个高命中率的提示结构？\n考察点：工程实践。回答要点：稳定内容前置并设断点，动态内容后置，避免时间戳与随机顺序，控制断点数量，按租户与模型维度隔离键，并监控命中率与命中长度。\n\n### 问题四：缓存一定降低成本吗？\n考察点：权衡。回答要点：不一定；首次写入有开销、命中 Token 单价虽低但仍计费、缓存失效与抖动会拉低命中率，短提示或低请求量场景下收益可能为负。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读官方提示词缓存文档（Claude 与 OpenAI 两方各一份），重点对照缓存断点、最小长度、有效期与命中计费口径，找出两者规则差异；这些规则直接对应第 3 节的匹配规则与第 7 节的边界说明，且会随版本更新，引用时以当前页面为准。\n\n再读 SGLang 论文的 RadixAttention 部分，理解服务侧用基数树自动发现共享前缀、并按 LRU 淘汰的机制，用它解释第 5 节脚本中容量与抖动的关系。\n\n阅读时把「规则」「实现」「度量」三层分开：官方文档给规则，SGLang 给实现，本课的成本模型给度量。涉及价格、最小长度等易变信息，不要引用未经核对的精确数值。"
+        }
+      ],
+      "related_courses": [
+        "prefix-caching",
+        "kv-cache",
+        "cache-hit-rate",
+        "cost-per-token"
+      ],
+      "references": [
+        {
+          "title": "Prompt caching",
+          "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+          "kind": "docs",
+          "note": "官方提示词缓存文档，重点读缓存断点、最小长度与命中计费口径。"
+        },
+        {
+          "title": "Prompt caching",
+          "url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+          "kind": "docs",
+          "note": "官方提示词缓存文档，重点读自动命中规则与缓存有效期。"
+        },
+        {
+          "title": "SGLang: Efficient Execution of Structured Language Model Programs",
+          "url": "https://arxiv.org/abs/2312.07104",
+          "kind": "paper",
+          "note": "提出 RadixAttention 基数树缓存，重点读前缀复用与缓存淘汰策略。"
+        }
+      ]
+    },
+    {
+      "id": "prefix-caching",
+      "title": "Prefix Caching",
+      "title_zh": "前缀缓存",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 30,
+      "prerequisites": [
+        "prompt-caching",
+        "kv-cache"
+      ],
+      "tags": [
+        "前缀缓存",
+        "块哈希",
+        "RadixAttention",
+        "写时复制"
+      ],
+      "summary": "掌握服务内部自动前缀缓存的机制：按 Token 块构造含父块哈希的键、用基数树管理分支、以写时复制共享只读块，并能量化命中率、淘汰策略与调度之间的相互作用。",
+      "learning_objectives": [
+        "写出块级前缀哈希键的构造方式与父块依赖",
+        "解释基数树、分支与写时复制如何支持共享前缀",
+        "分析淘汰策略与调度顺序对命中率的影响",
+        "用可运行脚本复现块级前缀复用与 LRU 淘汰"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 自动复用的对象\n前缀缓存（Prefix Caching）是推理服务**自动**识别并复用多个请求共有 Token 前缀的机制：把序列切成固定大小的块，为每个块计算包含父块哈希的键，命中时直接映射已有物理块，未命中才计算并写入。它不需要调用方显式标注断点，属于服务内部优化。\n\n一个具体例子：块大小 16 Token，两个请求分别以同一段 320 Token 的系统提示开头，再接不同问题。前 20 个块完全共享，只需为各自的问题部分计算新块；在 GQA 架构下每块 K/V 体积为 16 × 128 KiB = 2 MiB（沿用 [KV 缓存](course:kv-cache) 的每 Token 字节数），20 个共享块即省下 40 MiB 显存与对应的预填充计算。\n\n与 [提示词缓存](course:prompt-caching) 的区别在于层级：后者是 API 契约中的显式断点与计费语义，前者是运行时实现。与 [分页注意力](course:paged-attention) 的关系是：前缀缓存决定哪些逻辑块可以共享，分页机制提供共享所需的块表与写时复制能力。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么显式断点不够用\n真实服务的请求形态远比「固定系统提示 + 动态后缀」复杂：多轮对话会不断在前缀上追加，Agent 工作流会派生出多个共享历史的分支，few-shot 顺序可能变化，同一文档会被不同问题反复引用。若只靠调用方标注断点，任何结构变化都需要重新设计提示，且无法在服务端发现意料之外的公共前缀。\n\n第二个痛点是内存：即使知道前缀相同，若每个请求各自持有连续分配的 KV 区域，也无法安全地共享一段只读状态。需要块级寻址与引用计数，才能做到「多个块表指向同一物理块」。第三个痛点是调度：命中与否改变了请求的预填充成本，若调度器感知不到命中长度，就无法做出合理的准入与优先级决策。\n\n失败模式包括：哈希键不含父块信息导致不同位置相同内容误命中；淘汰策略把「即将被大量请求复用」的热块挤掉；以及在共享块上原地追加新 Token，破坏其他请求的历史状态。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 块哈希、基数树与写时复制\n设块大小为 B，逻辑块编号 j = floor(pos / B)，块内偏移 r = pos mod B。第 j 块的键不是简单的 Token 哈希，而是把父块键一起卷入的链式哈希：\n\n```math\n\\begin{aligned} &h_j = H(h_{j-1}, tokens[j\\cdot B : (j+1)\\cdot B], model_id, lora_id) &block_id = table[h_j]                  (\\text{命中时)} &physical_addr = block_id \\times  B + r       (KV \\text{张量内偏移)} \\end{aligned}\n```\n\n符号解释：H 是哈希函数，h_{j−1} 是父块键（根块为固定常量），tokens 区间是当前块的 Token ID 序列，model_id 与 lora_id 把不同模型或适配器隔离开；table 是键到物理块号的映射；block_id 与 r 共同给出内核读取地址。直觉：父块键进入哈希，使「同样 16 个 Token 出现在不同位置」得到不同键，从而保证只有从序列开头完全一致的前缀才能命中。\n\n基数树（Radix Tree / RadixAttention）把上述链式键组织成树：根到某节点的路径就是一段前缀，节点持有物理块与引用计数。请求到达时沿树做最长前缀匹配，命中路径上的节点引用计数加一；从叶节点继续追加时创建新分支。多个分支共享的祖先节点必须只读，因此追加采用写时复制（copy-on-write）：当某块被多个请求引用且需要修改时，先复制出新块再写。\n\n复杂度上，最长前缀匹配的代价是 O(命中块数)，与序列总长度无关；显存节省量约为 (共享块数 × 请求数 − 共享块数) × 每块字节数。淘汰时通常按 LRU 顺序释放引用计数为零的叶节点，并允许「被选中淘汰但尚未真正释放」的块在后续请求到来时被重新命中，从而避免抖动。\n\n> **研究状态：** 块大小、哈希维度、是否缓存最后一块、以及淘汰与调度的耦合方式，各实现差异较大；公开论文报告的高命中率来自特定多轮与 Agent 负载，属于工程实证，不宜外推为普遍结论。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 缓存层与调度层\n```diagram\n请求 Token 序列 ──▶ 切块(B=16) ──▶ 链式哈希 h_j = H(h_{j-1}, 块内容)\n                                        │\n                                        ▼\n                              基数树最长前缀匹配\n                       ┌──────────────────┴──────────────────┐\n                       ▼                                     ▼\n              命中: 复用只读物理块                   未命中: 计算并写入新块\n                       │                                     │\n                       │                              引用计数 = 1\n                       └──────────────┬──────────────────────┘\n                                      ▼\n                        块表映射(逻辑块 → 物理块)\n                                      │\n                                      ▼\n                    PagedAttention 内核 / 调度器准入与抢占\n```\n\n组件职责：切块与哈希由前端完成；基数树维护只读共享与引用计数；块表把逻辑块号翻译成物理地址；注意力内核按块读取 K/V；调度器依据命中长度估算本次预填充开销，决定准入与抢占顺序。\n\n时序上的一个要点：命中信息必须在调度之前可得，否则调度器会把命中请求当成需要全量预填充的请求，白白浪费批次槽位。释放时序同样关键：引用计数归零的块进入 LRU 队列，但真正回收要等到没有正在执行的内核引用它。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的块级前缀缓存\n下面用纯标准库实现链式块哈希、最长前缀匹配、写时复制与 LRU 淘汰。\n\n```python\nfrom collections import OrderedDict\n\nB = 16  # 块大小（Token 数）\n\ndef chain_keys(tokens):\n    h, out = 'ROOT', []\n    for i in range(0, len(tokens), B):\n        blk = tuple(tokens[i:i + B])\n        if len(blk) < B:\n            break                       # 尾部不足一块不缓存\n        h = (h, blk, 'model-A')        # 父块键进入哈希\n        out.append(h)\n    return out\n\nclass RadixCache:\n    def __init__(self, capacity=32):\n        self.blocks = OrderedDict()   # key -> [refcount, physical_id]\n        self.cap, self.next_id = capacity, 0\n        self.hit_blocks = self.miss_blocks = 0\n\n    def match(self, keys):\n        out = []\n        for k in keys:\n            if k not in self.blocks:\n                break\n            self.blocks.move_to_end(k)\n            out.append(k)\n        self.hit_blocks += len(out)\n        self.miss_blocks += len(keys) - len(out)\n        return out\n\n    def insert(self, keys):\n        for k in keys:\n            self.blocks[k] = [1, self.next_id]\n            self.next_id += 1\n            self.blocks.move_to_end(k)\n            while len(self.blocks) > self.cap:\n                victim, meta = self.blocks.popitem(last=False)\n                if meta[0] == 0:\n                    continue          # 简化：引用计数为 0 才回收\n\nif __name__ == '__main__':\n    common = list(range(320))\n    q1, q2 = common + [9001] * 32, common + [9002] * 32\n    c = RadixCache(capacity=64)\n    for name, seq in (('r1', q1), ('r2', q2), ('r1-again', q1)):\n        keys = chain_keys(seq)\n        hit = c.match(keys)\n        c.insert(keys[len(hit):])\n        print(name, 'total_blocks=%d' % len(keys), 'hit=%d' % len(hit))\n    print('hit_rate=%.2f' % (c.hit_blocks / (c.hit_blocks + c.miss_blocks)))\n```\n\n预期结果：第一个请求命中 0 块、写入 22 块；第二个请求命中前 20 块（共享 320 Token 前缀）、只写入 2 块；第三个请求应命中 22 块。总命中率约为 42/66 ≈ 0.64。实验把「前缀稳定性决定命中率」变成可观测的块数，也展示了父块键如何阻断不同位置的误命中。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地场景\n**多轮对话与分支采样**：同一会话历史派生多个候选回复时，祖先块只读共享，分支点后用写时复制开新块。配置重点是块大小与 LRU 容量，使热会话不被冷请求挤掉。\n\n**Agent 工作流与工具调用**：多个步骤共享长的工具 schema 与历史轨迹，调度器可按命中长度优先准入命中多的请求，缩短整体队列等待；相关权衡见 [连续批处理](course:continuous-batching)。\n\n**多适配器 / 多租户服务**：把 lora_id 与租户维度并入哈希键，实现逻辑隔离下的共享；监控 [缓存命中率](course:cache-hit-rate) 时应按租户分组，避免全局平均值掩盖某些租户的零命中。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 自动发现前缀 | 不需调用方标注断点 | 哈希与树查找的元数据开销 | 忽略键中的模型/适配器维度 |\n| 块级共享 | 显存与预填充双重节省 | 需引用计数与写时复制 | 在共享块上原地追加 |\n| 淘汰 | LRU 实现简单 | 与调度顺序耦合，可能抖动 | 只看全局命中率不看分布 |\n| 尾部块 | 避免缓存碎片 | 不足一块的部分不复用 | 期待短后缀也能命中 |\n\n适用边界：请求前缀高度分散、块大小设置过大导致命中粒度粗糙，或可用显存本就不足以容纳热块集合时，自动前缀缓存收益有限。另需注意位置编码：绝大多数实现要求共享前缀从位置 0 起完全一致，不能复用「文本相同但位置不同」的中间片段。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**寻址基础**：[分页注意力](course:paged-attention) 提供块表与非连续物理块，本课讨论的是在此基础上「哪些逻辑块可以共享」。\n\n**对外语义**：[提示词缓存](course:prompt-caching) 是调用方可见的断点与计费规则，本课是服务内部自动实现，二者可以共存。\n\n**度量口径**：[缓存命中率](course:cache-hit-rate) 把命中的块数/长度与收益关联起来，可用于核对第 5 节脚本的输出。\n\n**调度耦合**：[连续批处理](course:continuous-batching) 决定哪些请求在同一迭代执行，进而影响热块的驻留时间与淘汰顺序。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：复现块级共享，并观察块大小与容量对命中率的影响。\n\n步骤：1) 运行脚本，记录三次请求的命中块数；2) 把 B 从 16 改成 64，观察共享前缀对应的块数由 20 降为 5、总命中率如何变化；3) 把 capacity 降到 10，观察第三个请求是否仍能命中；4) 在公共前缀中间插入一个不同 Token，验证父块键使后续块全部失效。\n\n预期观察：块越大，命中粒度越粗但元数据越少；容量不足会明显降低重复请求的命中；前缀任一处改动会截断其后所有命中。\n\n思考题一：为什么尾部不足一块不进缓存？提示：考虑追加时该块内容还会变化与写时复制的代价。思考题二：调度顺序为什么会影响命中率？自检要点是热块的驻留时间与 LRU 队列位置由请求到达顺序决定。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：块哈希为什么要包含父块哈希？\n考察点：正确性。回答要点：保证键对应从序列开头起的唯一前缀，避免相同内容出现在不同位置时误命中；同时天然形成基数树的路径结构，便于最长前缀匹配。\n\n### 问题二：写时复制解决什么问题？\n考察点：共享状态的一致性。回答要点：多个请求的块表可能指向同一物理块，若某请求要追加或修改，必须先复制到新块再写，否则会破坏其他请求的历史 K/V。\n\n### 问题三：自动前缀缓存与显式提示词缓存能否同时开启？\n考察点：层次理解。回答要点：可以；显式断点决定 API 层的计费与复用边界，服务内部仍可自动发现更细的公共块，但要注意两者键空间与失效策略的一致性。\n\n### 问题四：命中率高就一定省显存吗？\n考察点：度量与边界。回答要点：还要看命中长度、共享请求数与块大小；高命中率若集中在极短前缀，节省有限；此外引用计数与元数据本身也占显存。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 vLLM 的 Automatic Prefix Caching 官方文档，重点看块哈希、命中条件与淘汰行为，用它核对第 3 节的链式键构造与第 7 节的边界说明；配置项名称与默认行为会随版本变化，请以当前页面为准。\n\n再读 SGLang 论文中的 RadixAttention 部分，重点看基数树、LRU 淘汰与调度顺序如何共同决定命中率，并对照第 4 节的时序说明与第 5 节的脚本；论文中的加速数字来自特定多轮与 Agent 负载，迁移前需自行压测。\n\n最后读 PagedAttention 论文的第 4 节，确认非连续块与块表是共享得以实现的前提，从而把本课的「逻辑共享」与「物理寻址」串起来。"
+        }
+      ],
+      "related_courses": [
+        "paged-attention",
+        "prompt-caching",
+        "cache-hit-rate",
+        "continuous-batching"
+      ],
+      "references": [
+        {
+          "title": "Automatic Prefix Caching - vLLM",
+          "url": "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html",
+          "kind": "docs",
+          "note": "vLLM 官方前缀缓存文档，重点读哈希块复用与淘汰行为。"
+        },
+        {
+          "title": "SGLang: Efficient Execution of Structured Language Model Programs",
+          "url": "https://arxiv.org/abs/2312.07104",
+          "kind": "paper",
+          "note": "提出 RadixAttention 基数树缓存，重点读前缀复用与缓存淘汰策略。"
+        },
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "SOSP 2023 论文，提出 PagedAttention 与块表，重点读第 4 节内存管理和第 5 节调度与抢占。"
+        }
+      ]
+    },
+    {
+      "id": "paged-attention",
+      "title": "PagedAttention",
+      "title_zh": "分页注意力",
+      "module_id": "inference-optimization",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 45,
+      "prerequisites": [
+        "kv-cache"
+      ],
+      "tags": [
+        "PagedAttention",
+        "块表",
+        "显存碎片",
+        "写时复制"
+      ],
+      "summary": "理解 PagedAttention 如何借鉴操作系统分页，用块表把逻辑 KV 序列映射到非连续物理块，给出分块 softmax 的递推推导与可运行数值验证，并解释它如何同时解决碎片、预留浪费与前缀共享。",
+      "learning_objectives": [
+        "写出块表映射公式与逻辑地址到物理地址的换算",
+        "推导分块 online softmax 的合并递推并验证数值等价性",
+        "解释内部碎片、外部碎片与预留浪费的成因",
+        "说明写时复制与抢占恢复如何支撑共享与调度"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 从连续区域到块表\nPagedAttention 把每个请求的 KV 缓存切成固定大小的块（block），并用一张块表（block table）记录「逻辑块号 → 物理块号」的映射，使 KV 状态可以存放在非连续的显存块中。注意力内核按块读取，而不是要求一段连续内存。\n\n这是操作系统虚拟内存分页思想在注意力内核上的移植：逻辑块相当于虚拟页，物理块相当于页帧，块表相当于页表。一个具体数字：块大小 B=16、L=32、h_kv=8、head_dim=128、FP16 时，每 Token 128 KiB（见 [KV 缓存](course:kv-cache)），每个物理块为 16 × 128 KiB = 2 MiB；一个 4096 Token 的请求需要 256 个块，即 512 MiB，但这些块可以散落在显存各处。\n\n边界：本课关注内存管理与内核读取方式；跨请求识别哪些块相同由 [前缀缓存](course:prefix-caching) 完成，把请求组织成迭代批次由 [连续批处理](course:continuous-batching) 完成。三者常被合称为一套服务栈，但职责不同。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 三类显存浪费\n朴素方案为每个请求按最大可能长度预留一段连续 KV 区域，会产生三种浪费。内部碎片：请求只用了预留区域的一部分，剩余部分直到请求结束都无法给别人用。外部碎片：不同请求预留区域大小不一，反复分配释放后显存中出现大量不连续空洞，虽然有总量却拼不出一整段。预留浪费：为「可能达到的最大长度」预留，而实际输出往往远短于上限。\n\nPagedAttention 论文报告在当时的基线系统中，KV 缓存相关显存有相当比例被这类浪费占据；这里不引用精确百分比，重点是其成因：连续性与预留在动态长度场景下天然不成立。\n\n第二个痛点是共享困难。即使两个请求前缀完全相同，各自独立的连续区域也无法只共享一段；必须整段复制，既费显存又费拷贝带宽。第三个痛点是调度：抢占一个请求时，若其 KV 是连续大块，只能整体换出或整体丢弃重算，代价随长度线性增长。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 块表映射与分块 softmax\n设块大小 B，逻辑位置 p 对应逻辑块 j = floor(p / B) 与块内偏移 r = p mod B；块表给出物理块号 b_j，则：\n\n```math\n\\begin{aligned} &j = \\operatorname{floor}(p / B),  r = p mod B &b_j = block_table[request][j] &addr(p) = b_j \\times  B \\times  (2 \\times  L \\times  h_kv \\times  head_dim) + r \\times  (2 \\times  L \\times  h_kv \\times  head_dim) \\end{aligned}\n```\n\n符号解释：block_table 是按请求的映射表；括号里的因子是每个位置每层 K 与 V 的元素数乘字节数（即每 Token 字节数 2 × L × h_kv × head_dim × bytes_per_elem，此处把字节数并入张量步长）；addr(p) 是内核读取第 p 个位置 K/V 的起始地址。直觉是逻辑上连续的位置在物理上可以任意分散，内核只要多一次块表查表。\n\n注意力按块计算时，不能简单地把每个块的 softmax 结果相加，因为 softmax 的归一化分母是全局的。采用 online softmax 递推：对每个块 c，先算块内最大 m_c = max(s_c)、块内指数和 ℓ_c = Σ exp(s_c − m_c)、块内归一化加权平均 o_c = [Σ exp(s_c − m_c) · v_c] / ℓ_c；再把已累积的归一化输出 o_old 与新块 o_c 合并并重新归一化：\n\n```math\n\\begin{aligned} &m_new = \\operatorname{max}(m_old, m_c) &\\ell _new = \\operatorname{exp}(m_old - m_new) \\cdot  \\ell _old + \\operatorname{exp}(m_c - m_new) \\cdot  \\ell _c &o_new = [\\operatorname{exp}(m_old - m_new) \\cdot  \\ell _old \\cdot  o_old &+ \\operatorname{exp}(m_c - m_new) \\cdot  \\ell _c \\cdot  o_c] / \\ell _new &output = o_new \\end{aligned}\n```\n\n符号解释：s_c 是该块内查询与所有键的缩放点积分数向量，v_c 是对应值向量；m 是已见块的最大分数，用于数值稳定；ℓ 是以当前最大值为基准的指数和；o 是当前已见块上的归一化加权平均（即运行中的 softmax 输出），o_c 是块内归一化输出。每次合并用 exp(·) 把两块拉到同一基准，分子为两块未归一化贡献之和，再除以 ℓ_new 重新归一化；因此 output 直接等于 o_new，无需最后再做一次除法。直觉：softmax 的结合律允许分块累加，只要每一步都把归一化常数带着一起走。\n\n复杂度上，块表查表是 O(块数) 的额外开销，注意力主体仍是 O(s · head_dim)；显存占用从「预留长度 × 请求数」变为「已用块数 × 每块字节数」，理论上只多出最后一个块的内部碎片，最多 (B−1) 个 Token 的浪费每请求。共享时多个块表项指向同一物理块并用引用计数与写时复制保护，这与 [显存占用](course:vram-usage) 中的缓存账本直接对应。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 架构与内核数据流\n```diagram\n请求 ──▶ 逻辑序列(按 B 切块) ──▶ 块表 [j → b_j]\n                                      │\n                    ┌─────────────────┼─────────────────┐\n                    ▼                 ▼                 ▼\n               物理块池 b₀       b₁  b₂ ...      空闲块队列\n                    │                 │                 │\n                    └────────┬────────┘                 │\n                             ▼                          │\n              PagedAttention 内核(逐块读 K/V, online softmax)\n                             │                          │\n                             ▼                          │\n                   生成 1 Token ──▶ 追加/分配新块 ◀───────┘\n                             │\n                             ▼\n              引用计数 / 写时复制 / 抢占换出与恢复\n```\n\n组件职责：块表由运行时维护；物理块池是全局共享的显存池；内核只按块表读，不关心连续性；空闲块队列支持 O(1) 分配与回收；引用计数与写时复制保证共享块只读安全。\n\n时序与状态变化：预填充时按 n 分配 ceil(n/B) 个块并写满；每步解码追加 1 个 Token，只有当最后一块写满时才申请新块；请求结束或抢占时把块归还空闲队列（引用计数归零后）。抢占恢复可以只重算被换出的块，而非整个序列，这是与迭代级调度配合的关键。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 两段可运行验证\n第一段实现块表映射与共享/写时复制的分配器；第二段用纯 Python 验证分块 online softmax 与一次性 softmax 数值等价。\n\n```python\nclass BlockPool:\n    def __init__(self, n_blocks=64, B=16):\n        self.free = list(range(n_blocks))\n        self.refs = {}                 # 物理块 -> 引用计数\n        self.B = B\n        self.cow = 0\n\n    def alloc(self, n):\n        out = [self.free.pop() for _ in range(n)]\n        for b in out:\n            self.refs[b] = 1\n        return out\n\n    def share(self, table):\n        for b in table:\n            self.refs[b] += 1\n        return list(table)\n\n    def append(self, table):\n        # 逻辑块满时新分配；若末块被共享则写时复制\n        last = table[-1]\n        if self.refs[last] > 1:\n            new = self.free.pop()\n            self.refs[new] = 1\n            self.refs[last] -= 1\n            table[-1] = new\n            self.cow += 1\n        return table\n\n    def addr(self, table, p, stride=1):\n        j, r = divmod(p, self.B)\n        return (table[j] * self.B + r) * stride\n\nif __name__ == '__main__':\n    pool = BlockPool()\n    t1 = pool.alloc(20)          # 320 Token 的共享前缀\n    t2 = pool.share(t1)          # 第二个请求共享前缀\n    pool.append(t2)              # 追加触发写时复制\n    print('shared_refs=', pool.refs[t1[0]], 'cow=', pool.cow,\n          'addr(p=17)=', pool.addr(t1, 17))\n```\n\n预期结果：shared_refs=2（第一个块仍被两个块表引用），cow=1，addr(p=17) 按 t1 的第 1 个逻辑块、块内偏移 1 计算得到具体整数。要点是共享块保持只读，只有需要修改的末块被复制。\n\n```python\nimport math\n\ndef full_softmax(scores, values):\n    m = max(scores)\n    e = [math.exp(s - m) for s in scores]\n    z = sum(e)\n    return sum(e[i] * values[i] for i in range(len(e))) / z\n\ndef paged_softmax(scores, values, B=4):\n    # 维护 (m, l, o): l 为指数和, o 为已见块的归一化加权平均\n    m, l, o = -1e30, 0.0, 0.0\n    for i in range(0, len(scores), B):\n        s, v = scores[i:i+B], values[i:i+B]\n        m_c = max(s)\n        e = [math.exp(x - m_c) for x in s]\n        l_c = sum(e)\n        o_c = sum(e[k] * v[k] for k in range(len(e))) / l_c   # 块内归一化输出\n        m_new = max(m, m_c)\n        a, b = math.exp(m - m_new), math.exp(m_c - m_new)\n        l_new = a * l + b * l_c\n        o = (a * l * o + b * l_c * o_c) / l_new              # 每步重归一化\n        m, l = m_new, l_new\n    return o\n\nif __name__ == '__main__':\n    s = [0.7, -2.3, 4.1, 1.5, 3.3, -1.2, 0.0, 2.8, 5.6, -0.4]\n    v = [0.1 * (i + 1) for i in range(len(s))]\n    a, b = full_softmax(s, v), paged_softmax(s, v, B=4)\n    print('full=%.9f paged=%.9f diff=%.3e' % (a, b, abs(a - b)))\n```\n\n预期结果：full 与 paged 的输出在小数点后 9 位一致，diff 约为 1e-16 量级（浮点舍入误差）。这验证了分块读取 K/V 并逐块合并不会改变注意力的精确结果——PagedAttention 是精确算法，不是近似。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**高并发在线服务**：块大小通常取 16 或 32，兼顾内部碎片与块表规模；配合迭代级调度，让新请求在任意迭代插入。监控重点是可分配块数与抢占频率，而非单请求显存峰值。\n\n**共享长前缀**：把相同系统提示或文档的块通过引用计数共享，并在分支处写时复制，这与 [前缀缓存](course:prefix-caching) 的基数树策略配合；配置上要保证哈希键含模型与适配器维度。\n\n**显存紧张下的抢占**：当空闲块耗尽，按策略换出部分请求的块（或丢弃并重算），恢复时只需重算被换出部分；[连续批处理](course:continuous-batching) 的迭代边界正好提供抢占点。可选策略是换出整个序列还是逐块换出，取决于互联带宽与重算成本。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 碎片 | 只剩最后一块内部碎片 | 块表与引用计数的元数据开销 | 块设得过大导致浪费回升 |\n| 分配 | 按实际使用量增长，无需预留 | 内核多一次间接寻址 | 假设分页无额外开销 |\n| 共享 | 多块表指向同一物理块 | 需写时复制与正确的引用计数 | 在共享块上原地写 |\n| 抢占 | 可逐块换出与恢复 | 重算或传输仍有成本 | 抢占过频反而损失吞吐 |\n\n适用边界：请求长度几乎固定、并发很低且没有共享前缀时，分页的收益主要来自消除预留，可能不如精心设计的连续布局；块表查表与内核复杂度也会在小模型上显得不划算。另一个边界是：分页解决的是 KV 状态的布局问题，权重、激活与通信开销不在其覆盖范围内。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**状态本身**：[KV 缓存](course:kv-cache) 给出每 Token 字节数与追加语义，本课改变的是这些字节放在哪里、如何寻址。\n\n**共享判定**：[前缀缓存](course:prefix-caching) 负责识别可共享的逻辑块，本课提供块表、引用计数与写时复制的物理手段。\n\n**调度配合**：[连续批处理](course:continuous-batching) 决定迭代成员与抢占时机，分页使「随时插入/换出请求」在工程上可行。\n\n**容量核算**：[显存占用](course:vram-usage) 把权重、激活、块池与元数据放进统一账本，可用于解释为何块池耗尽会触发抢占。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：验证分块 softmax 的精确性，并观察碎片与共享的量化效果。\n\n步骤：1) 运行第二段脚本，把 B 从 4 改成 1、3、7，确认 diff 始终在浮点误差量级；2) 运行第一段脚本，把共享请求数从 2 增到 8，观察 refs 与 cow 的变化；3) 计算 4096 Token 请求在 B=16 与 B=64 两种设置下的最后一块最坏浪费（分别为 15 与 63 个 Token）；4) 在块池耗尽时模拟抢占，记录需要重算的块数。\n\n预期观察：分块大小不影响数值结果；共享请求越多，写时复制只发生在被修改的块；块越大内部碎片上限越高但块表越短。\n\n思考题一：为什么 online softmax 必须维护最大值 m？提示：考虑 exp 在分数很大时的上溢。思考题二：如果块表映射到尚未分配的物理块会发生什么？自检要点是内核读取前必须由运行时保证块已分配且引用有效。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：PagedAttention 消除了哪几类显存浪费？\n考察点：内存管理。回答要点：按最大长度预留造成的预留浪费、请求未用满造成的内部碎片、以及反复分配释放造成的外部碎片；块式分配只剩最后一块的内部碎片。\n\n### 问题二：分块计算注意力为何仍能保持精确？\n考察点：数值算法。回答要点：使用 online softmax，维护全局最大值与指数和，把块内归一化输出与已累积输出按 exp 拉到同一基准加权合并，再除以新的指数和重新归一化；这是精确结合律而非近似，可用数值实验验证。\n\n### 问题三：多个请求如何安全共享同一物理块？\n考察点：一致性。回答要点：块表指向同一物理块并维护引用计数，共享块只读；需要追加或修改时触发写时复制，复制出新块后再写。\n\n### 问题四：块大小如何权衡？\n考察点：工程参数。回答要点：块大则块表短、查找少，但最后一块内部碎片大、共享粒度粗；块小则相反，还会增加块表与调度元数据；常见取值为十几到几十个 Token。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n首读 PagedAttention 论文，重点读第 4 节内存管理与第 5 节调度、抢占与恢复；第 3 节的块表映射与第 4 节的架构图都以它为依据，同时核对第 7 节表格中每项代价的出处。\n\n再读 Orca 论文，理解迭代级调度为何天然需要非连续、可增删的 KV 布局；接着读 FlashAttention 论文，重点看 online softmax 与分块 IO 的原理论证，用它加深第 3 节递推的理解——两者分块的动机不同（显存管理 vs IO 感知），但共用同一套数值技巧。\n\n然后读 FlashInfer 论文，了解面向服务的注意力内核如何把页式 KV 布局与可组合内核统一起来；最后查 vLLM 官方文档，把块大小、显存比例与抢占模式等配置项与前面的组件对应。\n\n涉及具体配置默认值与硬件数字的内容以当前官方文档为准；论文中的吞吐提升是在其实验负载下测得的，迁移前需自行压测。"
+        }
+      ],
+      "related_courses": [
+        "kv-cache",
+        "prefix-caching",
+        "continuous-batching",
+        "vram-usage"
+      ],
+      "references": [
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "SOSP 2023 论文，提出 PagedAttention 与块表，重点读第 4 节内存管理和第 5 节调度与抢占。"
+        },
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "OSDI 2022 论文，提出迭代级调度，重点读调度器设计与实验结果。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "NeurIPS 2022 论文，提出分块与重计算的 IO 感知精确注意力，重点读 IO 复杂度证明。"
+        },
+        {
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "url": "https://arxiv.org/abs/2501.01005",
+          "kind": "paper",
+          "note": "面向服务的注意力内核库，重点读页式 KV 布局与可组合内核设计。"
+        },
+        {
+          "title": "vLLM Documentation",
+          "url": "https://docs.vllm.ai/en/latest/",
+          "kind": "docs",
+          "note": "vLLM 官方文档，重点查 serving 参数、调度与显存相关配置项。"
+        }
+      ]
+    },
+    {
+      "id": "continuous-batching",
+      "title": "Continuous Batching",
+      "title_zh": "连续批处理",
+      "module_id": "inference-optimization",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 40,
+      "prerequisites": [
+        "prefill-and-decode"
+      ],
+      "tags": [
+        "连续批处理",
+        "迭代级调度",
+        "抢占",
+        "吞吐"
+      ],
+      "summary": "掌握连续批处理如何在每次解码迭代重新组批，推导批次步长与吞吐的关系，并用可运行调度器对比请求级批处理的槽位利用率、抢占行为与 SLO 权衡。",
+      "learning_objectives": [
+        "描述 waiting / running / swapped 状态机与每迭代组批流程",
+        "推导批次步长、槽位利用率与吞吐之间的关系",
+        "解释准入控制、抢占与恢复的触发条件",
+        "用可运行脚本对比连续批处理与请求级批处理的效率差异"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 调度的粒度\n连续批处理（Continuous Batching），也称迭代级调度（iteration-level scheduling）或 in-flight batching，指调度器在**每一次解码迭代**重新决定批次成员：请求一旦生成结束就立刻释放槽位，等待队列中的新请求可以在下一个迭代插入，不必等整个批次完成。\n\n对比一个具体数字：请求级批处理把 8 个请求绑成一批，输出长度分别为 10、20、…、200 个 Token，批次生命周期等于最长请求的 200 步，前 7 个请求完成后槽位一直空转；连续批处理下这 8 个槽位会被新请求立即填满，稳态下有效并发仍是 8。Orca 论文提出这一调度粒度，之后成为主流推理服务的默认组织方式。\n\n边界：本课关注把哪些请求放在同一迭代执行；两阶段算子的差异见 [预填充与解码](course:prefill-and-decode)，KV 状态的物理增删依赖 [分页注意力](course:paged-attention)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 请求级批处理的长尾\n自回归请求的输出长度事先未知且差异极大：有的回答 20 个 Token 就结束，有的要生成上千个 Token。若批次必须集体完成，批次时长等于 max(输出长度) × 单步耗时，短请求占用的槽位在剩余时间里既不产出也不让位，GPU 利用率随批次尾部快速下降。\n\n第二个痛点是队头阻塞：新请求只能等当前批次整体结束才能进入，TTFT 的排队项被拉长到与最长输出同量级。第三个痛点是为了填满批次而静态增大 batch，又会让长上下文请求的 KV 累计占用接近显存上限，触发重算或拒绝服务。\n\n失败模式包括：把预填充与解码强行绑在同一批次形状里，长预填充使所有解码步停顿；以及抢占策略不当，把即将完成的请求换出，造成反复重算与吞吐塌陷。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 状态机、批次形状与吞吐模型\n调度器维护三类状态：waiting（已到达，待准入）、running（占据槽位，参与当前迭代）、swapped（被抢占，KV 状态换出到 CPU 内存或丢弃待重算）。每个迭代执行：检查完成 → 释放槽位 → 从 waiting 准入 → 组批 → 执行一次前向 → 追加 Token → 检查停止条件。\n\n批次形状不再是固定的 [batch, seq_len]，而是把各请求的当前步拼起来：解码请求各贡献 1 个位置，预填充请求贡献一个 chunk 的若干位置；总位置数与总 KV 读取量共同决定这一步的耗时。\n\n```math\n\\begin{aligned} &T_step \\approx  \\operatorname{max}(FLOPs_batch / C_eff, Bytes_batch / B_eff) + T_sched &Bytes_batch \\approx  2P + \\sum _i KV_bytes_per_tok \\times  s_i &Throughput = \\sum _i (Token_i) / \\sum _t T_step(t) &Utilization = \\sum _t active_slots(t) / (T_total \\times  max_slots) \\end{aligned}\n```\n\n符号解释：FLOPs_batch 与 Bytes_batch 是当前迭代所有位置的计算量与读字节数；C_eff、B_eff 是有效算力与有效带宽；T_sched 是调度与内核启动开销；s_i 是请求 i 当前序列长度；active_slots(t) 是第 t 步真正产出的槽位数。第一式说明批次步长由最受限资源决定；第三式把吞吐定义为总产出 Token 除以总时间；第四式是槽位利用率，请求级批处理在尾部的 active_slots 明显下降。\n\n数值例子：单步 T_step = 25 ms、max_slots = 8、连续批处理下 8 个槽位始终活跃，则吞吐约 8 / 0.025 = 320 Token/s；请求级批处理若平均只有一半时间槽位有效，则降至约 160 Token/s。注意这里的 2P 权重读取被整个批次共享，正是组批摊薄成本的来源。\n\n准入控制需要一个显存约束：\n\n```math\nAdmit(q) iff free_blocks \\ge  \\operatorname{ceil}((n_q + 1) / B) + reserve\n```\n\n其中 n_q 是请求 q 的当前长度，B 是块大小，reserve 是给已有请求继续生成预留的块数。若不满足，则不准入或触发抢占；抢占遵循「换出最晚完成的请求」等策略，恢复时依赖分页块表把被换出的块重新映射。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 调度器架构\n```diagram\n请求到达 ──▶ waiting 队列 ──▶ 准入检查(空闲块/预留/SLO)\n                                  │ 通过\n                                  ▼\n                            running 集合(块表 + 采样状态)\n                                  │\n              ┌───────────────────┼───────────────────┐\n              ▼                   ▼                   ▼\n        完成/停止判定       抢占(块不足/SLO)     组批(解码 + 预填充块)\n              │                   │                   │\n              ▼                   ▼                   ▼\n        释放槽位到空闲池     swapped 队列      一次前向 + 采样 + 追加 KV\n              │                   │                   │\n              └───────────────────┴───────────────────┘\n                                  │ 下一迭代\n                                  └──▶ 重新组批\n```\n\n组件职责：准入检查把显存约束与 SLO 转成可执行决策；running 集合持有块表与采样参数；组批器把不同长度、不同阶段的请求拼成一个可执行批次；完成判定触发块归还；抢占器负责换出与恢复。\n\n时序上，每个迭代是原子的：批次内所有请求共享一次权重读取，因此长预填充 chunk 会拉长该迭代的 T_step，影响同批解码请求的 TPOT。这正是分块预填充与无停顿批处理要解决的问题。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的调度器对比\n第一段对比请求级批处理与连续批处理的槽位利用率；第二段实现带抢占与准入的迭代调度。\n\n```python\ndef static_batching(lengths, max_slots=8, step_ms=25):\n    # 批次整体等最长请求完成，已完成的槽位保持空转\n    total_steps = max(lengths)\n    active = sum(min(x, total_steps) for x in lengths)\n    used = total_steps * max_slots\n    return active / used, active / (total_steps * step_ms / 1000)\n\ndef continuous_batching(lengths, arrivals, max_slots=8, step_ms=25):\n    # 每迭代释放完成槽位并准入新请求；arrivals[step] 为该步新到请求数\n    running, active, steps, t = list(lengths[:max_slots]), 0, 0, 0\n    queue = lengths[max_slots:]\n    while running or queue:\n        active += len(running)\n        steps += 1\n        running = [x - 1 for x in running if x - 1 > 0]\n        while len(running) < max_slots and queue:\n            running.append(queue.pop(0))\n        t += 1\n        if arrivals and t < len(arrivals):\n            queue.extend([50] * arrivals[t])\n    return active / (steps * max_slots), active / (steps * step_ms / 1000)\n\nif __name__ == '__main__':\n    L = [10, 20, 40, 60, 80, 120, 160, 200]\n    print('static', static_batching(L))\n    print('continuous', continuous_batching(L, [1] * 40))\n```\n\n预期结果：请求级批处理的槽位利用率约为 (10+20+40+60+80+120+160+200)/(200×8) = 690/1600 ≈ 0.43；连续批处理在有后续请求补充时达到约 0.92，吞吐约从 138 Token/s 提升到 293 Token/s。实验刻画的是调度粒度差异，不含内核开销变化。\n\n```python\nclass IterScheduler:\n    def __init__(self, free_blocks=40, B=16, reserve=8):\n        self.free, self.B, self.reserve = free_blocks, B, reserve\n        self.running, self.swapped = {}, []\n        self.preempts = self.generated = 0\n\n    def need(self, n):\n        return (n + 1 + self.B - 1) // self.B\n\n    def step(self, requests):\n        for rid, n in requests:\n            if rid in self.running:\n                continue\n            if self.free - self.reserve < self.need(n):\n                if self.running:\n                    victim = max(self.running, key=lambda k: self.running[k][0])\n                    self.free += self.need(self.running[victim][0])\n                    self.swapped.append((victim, self.running.pop(victim)))\n                    self.preempts += 1\n                else:\n                    continue\n            blocks = self.need(n)\n            self.free -= blocks\n            self.running[rid] = [n, 0]\n        for rid, (n, done) in list(self.running.items()):\n            self.running[rid][0] += 1\n            self.running[rid][1] += 1\n            self.generated += 1\n            if self.running[rid][1] >= 30:\n                self.free += self.need(self.running[rid][0])\n                del self.running[rid]\n\nif __name__ == '__main__':\n    s = IterScheduler(free_blocks=20)\n    for step in range(20):\n        s.step([('r%d' % step, 64)])\n    print('generated=', s.generated, 'preempts=', s.preempts,\n          'running=', len(s.running), 'swapped=', len(s.swapped))\n```\n\n预期结果：20 个请求逐步到达、块池有限时，脚本会输出正的 preempts 与 swapped 数量，generated 为各请求实际完成的步数总和。观察要点是：准入检查与抢占把显存约束变成调度行为，抢占过频会牺牲吞吐换取新请求的 TTFT。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**在线聊天**：设置较小的单批预填充 Token 预算与等待上限，优先保证 TPOT 尾部；抢占策略倾向于换出长输出请求，避免新请求 TTFT 排队过久。\n\n**吞吐优先的批服务**：放大 max_slots 与块池，允许新请求排队以填满批次；监控 [吞吐量](course:throughput) 与槽位利用率，抢占仅在显存逼近上限时触发。\n\n**混合长短请求**：用分块预填充把长请求切成可控 chunk 与解码搭便车，避免生成停顿；[容量规划](course:capacity-planning) 需按块数与预留量而非请求数估算可服务规模。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 调度粒度 | 槽位即时复用，吞吐显著提升 | 每步调度与内核启动开销 | 极低并发下仍照搬复杂调度 |\n| 延迟 | 新请求无需等整批结束 | 长预填充 chunk 仍会拉长本迭代 | 只看平均 TPOT 不看 P99 |\n| 显存 | 按块动态分配与回收 | 需准入控制与抢占恢复 | 不设 reserve 导致运行中耗尽 |\n| 公平性 | 可设计优先级与配额 | 抢占过频引起重算抖动 | 总是换出同一类请求 |\n\n适用边界：并发极低、所有请求长度接近且可静态分组时，连续批处理的收益有限；此外它并不能突破带宽或算力上限，只是把闲置资源用起来。\n\n> **研究状态：** 最优批次大小、预填充预算与抢占策略依赖请求分布与 SLO 组合；Sarathi-Serve 等论文给出的是特定负载下的实测权衡，属于工程实证，不宜作为普适配置。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**算子差异**：[预填充与解码](course:prefill-and-decode) 解释为何解码与预填充混跑会产生停顿，是设置单批预填充预算的依据。\n\n**物理前提**：[分页注意力](course:paged-attention) 的块表与引用计数使「随时插入、换出、恢复请求」具备可实现的内存基础。\n\n**度量**：[吞吐量](course:throughput) 给出 Token/s 与请求/s 的统计口径，用于核对第 3 节与第 5 节的估算。\n\n**规模**：[容量规划](course:capacity-planning) 把块池、预留与到达率放进同一模型，决定应部署多少实例。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：复现槽位利用率对比，并观察抢占与准入的耦合。\n\n步骤：1) 运行第一段脚本，记录两种调度的利用率与吞吐；2) 把 arrivals 全设为 0，观察连续批处理在没有补充请求时退化为接近静态批处理；3) 运行第二段脚本，把 free_blocks 从 20 降到 8，记录 preempts 与 generated 的变化；4) 调整 reserve，观察对抢占频率和新请求准入的影响。\n\n预期观察：没有补充请求时连续批处理优势消失；块池越小抢占越频繁，生成总量未必增加；reserve 增大保护运行中的请求但抬高准入门槛。\n\n思考题一：为什么组批能摊薄权重读取却不改变 KV 读取总量？提示：区分 2P 与 Σ KV_bytes_per_tok × s_i。思考题二：抢占换出与丢弃重算各适合什么场景？自检要点是换出依赖 CPU-GPU 传输带宽，重算依赖算力与序列长度。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：连续批处理与请求级批处理的根本区别是什么？\n考察点：调度粒度。回答要点：前者在每个解码迭代重新组批，完成的请求立即释放槽位、新请求可插入；后者批次生命周期绑定最慢请求，尾部槽位空转。\n\n### 问题二：写出生效的准入约束并解释预留项。\n考察点：显存与稳定性。回答要点：空闲块需覆盖新请求的 ceil((n+1)/B) 并保留 reserve 给已有请求继续生成，否则运行中会耗尽块池；不满足时拒绝准入或抢占。\n\n### 问题三：为什么长预填充会影响同批请求的 TPOT？\n考察点：批次同步。回答要点：迭代内算子集体完成，长 GEMM 拉长 T_step；可用分块预填充限制单迭代预填充量，或把两阶段隔离。\n\n### 问题四：抢占策略不当会造成什么后果？\n考察点：权衡。回答要点：换出/重算成本上升、吞吐塌陷、某些请求被反复抢占导致饥饿；需要按剩余长度、优先级与公平性设计策略。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n以 Orca 论文开篇，重点读迭代级调度的设计与实验，它直接对应第 3 节状态机与第 5 节的对比脚本；再读 PagedAttention 论文第 5 节，看抢占、换出与块表如何配合。\n\n接着读 SARATHI 与 Sarathi-Serve，前者给出分块预填充与解码搭便车的动机，后者把吞吐-延迟权衡写成 SLO 约束并讨论无停顿批处理；对照第 7 节表格检查哪些结论有实验依据。\n\n最后查 vLLM 官方文档，把批次上限、显存比例与抢占模式等配置项与前面的组件一一对应。涉及默认参数值与硬件数字请以当前官方文档为准，论文中的加速比不可直接外推。"
+        }
+      ],
+      "related_courses": [
+        "prefill-and-decode",
+        "paged-attention",
+        "throughput",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "OSDI 2022 论文，提出迭代级调度，重点读调度器设计与实验结果。"
+        },
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "SOSP 2023 论文，提出 PagedAttention 与块表，重点读第 4 节内存管理和第 5 节调度与抢占。"
+        },
+        {
+          "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+          "url": "https://arxiv.org/abs/2308.16369",
+          "kind": "paper",
+          "note": "提出分块预填充与解码搭便车，重点读 chunked prefill 的动机与算力利用分析。"
+        },
+        {
+          "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+          "url": "https://arxiv.org/abs/2403.02310",
+          "kind": "paper",
+          "note": "提出无停顿批处理与 SLO 权衡，重点读 stall-free batching 与吞吐-延迟实验。"
+        },
+        {
+          "title": "vLLM Documentation",
+          "url": "https://docs.vllm.ai/en/latest/",
+          "kind": "docs",
+          "note": "vLLM 官方文档，重点查 serving 参数、调度与显存相关配置项。"
+        }
+      ]
+    },
+    {
+      "id": "flash-attention",
+      "title": "FlashAttention",
+      "title_zh": "FlashAttention",
+      "module_id": "inference-optimization",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 45,
+      "prerequisites": [
+        "self-attention",
+        "gpu-architecture"
+      ],
+      "tags": [
+        "FlashAttention",
+        "IO 感知",
+        "online softmax",
+        "重计算"
+      ],
+      "summary": "理解 FlashAttention 如何以 IO 感知的分块与重计算得到精确注意力：推导 HBM 访问复杂度、张量形状与 online softmax 递推，并用可运行脚本验证数值等价与带宽节省。",
+      "learning_objectives": [
+        "写出标准注意力与分块注意力的 HBM 访问复杂度",
+        "推导分块大小与片上存储 M 的关系",
+        "用可运行实现验证分块注意力的数值等价性",
+        "说明重计算如何以算力换显存并解释反向传播差异"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 精确但 IO 感知\nFlashAttention 是一种**精确**注意力算法：输出与标准缩放点积注意力在数值上等价（仅浮点舍入差异），但通过分块计算避免把大小为 [n, n] 的注意力矩阵写回高带宽显存（HBM），从而把瓶颈从显存读写转回计算。核心思想是 IO 感知（IO-awareness）：优化目标不是 FLOPs，而是 HBM 与片上 SRAM 之间的数据搬运量。\n\n一个具体数字：n=4096、单头、FP16 时，注意力分数矩阵为 4096 × 4096 × 2 字节 = 32 MiB；多头 h=32 时为 1 GiB，若再算 softmax 中间结果与反向所需的保存量，占用还要翻倍。这些中间张量在传统实现里都要写入 HBM 再读回，而典型 GPU 的片上 SRAM 只有几十 KB 到数 MB 量级，容量远小于 HBM 但带宽高一个数量级。\n\n边界：本课关注单层注意力的内核算法；缓存布局见 [KV 缓存](course:kv-cache)，跨设备切分见 [上下文并行](course:context-parallelism)，完整注意力公式属于 [自注意力](course:self-attention)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 传统实现慢在哪里\n标准实现把注意力拆成多个内核：先算 S = QK^T 并写回 HBM，再读 S 算 softmax 写回 P，再读 P 与 V 算输出。每个内核都要把 O(n²) 的中间张量在 HBM 与 SRAM 之间往返一次。由于矩阵乘的算术强度很高，而 softmax 等逐元素算子算术强度极低，整体时间被 HBM 带宽主导，而不是被算力主导。\n\n第二个痛点是显存占用随 n² 增长，使长上下文训练与预填充必须靠重算、切分或降低 batch 来换取可行性。第三个痛点是内核启动与同步开销：多个内核之间需要全局屏障，无法把计算与数据搬运重叠。\n\n已有的近似注意力（稀疏、低秩）确实减少了计算量，但会改变结果；而很多场景恰恰需要精确注意力作为基线。FlashAttention 的定位就是：不改变数学定义，只改变执行顺序与存储层次的使用方式。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 分块、online softmax 与 IO 复杂度\n设 Q、K、V 形状均为 [n, d]（单头），片上 SRAM 容量为 M（元素数），且 d ≤ M ≤ n·d。把 Q 分成 T_r = ceil(n / B_r) 个块，K/V 分成 T_c = ceil(n / B_c) 个块，取 B_c = floor(M / (4d))、B_r = min(floor(M / (4d)), d)，使一块 Q、一块 K、一块 V 能同时驻留 SRAM。\n\n```math\n\\begin{aligned} &S_ij = Q_i \\cdot  K_j^T / \\\\operatorname{sqrt}{d}           \\text{形状}[B_r, B_c] &m_c = rowmax(S_ij),  P_ij = \\operatorname{exp}(S_ij - m_c) &\\ell _c = rowsum(P_ij),  O_c = (P_ij \\cdot  V_j) / \\ell _c &m_new = \\operatorname{max}(m_old, m_c) &\\ell _new = \\operatorname{exp}(m_old - m_new)\\odot \\ell _old + \\operatorname{exp}(m_c - m_new)\\odot \\ell _c &O_new = [\\operatorname{exp}(m_old - m_new)\\odot \\ell _old\\odot O_old &+ \\operatorname{exp}(m_c - m_new)\\odot \\ell _c\\odot O_c] / \\ell _new \\end{aligned}\n```\n\n符号解释：Q_i、K_j、V_j 是分块后的子矩阵；S_ij 是块内分数矩阵，形状 [B_r, B_c]；m_c 是块内逐行最大值；P_ij 是块内未归一化指数矩阵（形状 [B_r, B_c]）；ℓ_c 是块内逐行指数和（形状 [B_r]）；O_c = (P_ij · V_j) / ℓ_c 是块内归一化输出（形状 [B_r, d]）；m_old、ℓ_old、O_old 是此前已见块累积的逐行最大值、指数和与归一化输出；⊙ 表示逐行相乘（广播到每一列），exp(·) 对矩阵逐元素作用；√d 是缩放因子。外层循环遍历 K/V 块、内层遍历 Q 块（或反之，取决于并行划分），每处理一块就把新块与前缀的统计量按上式拉到同一基准并重新归一化，结束时 output 直接等于 O_new，无需再做一次除法。直觉是：只要带着归一化常数走，softmax 就可以分块累加，无需物化完整 [n, n] 矩阵。\n\nIO 复杂度的关键推导：\n\n```math\n\\begin{aligned} &Standard_HBM_bytes \\approx  O(n\\cdot d + n²)     (\\text{写出并读回}S \\text{与}P) &Flash_HBM_bytes   \\approx  O(n²\\cdot d² / M)     (Q \\text{被重复扫描}T_c \\text{次)} &T_c = \\operatorname{ceil}(n / B_c) = O(n\\cdot d / M) \\end{aligned}\n```\n\n符号解释：Standard 的 n² 项来自注意力矩阵本身；Flash 中每个 K/V 块只从 HBM 读一次，但为处理所有 Q 块需要重复扫描 Q 共 T_c 次，每次 O(n·d)，因此总量为 O(n·d × T_c) = O(n²·d²/M)（主项，不含 Q、K、V 自身读取与输出写回）。M 越大（片上存储越多），重复扫描次数越少。数值例子（单头、FP16）：n=4096、d=128、B_c=256，则 T_c=16，Flash 重复扫描 Q 的访问量约为 16 × 4096 × 128 × 2 字节 = 16 MiB；标准实现中 S 与 P 各 4096² × 2 字节 = 32 MiB，写 S、读 S、写 P、读 P 共 4 趟约 128 MiB，二者相差约 8 倍（不到一个数量级）。h 个头时两边同乘 h，比值不变。按复杂度看，标准方案的主导项为 4·n² 个元素（S 与 P 各写读一趟），Flash 为 T_c·n·d ≈ n²·d/B_c 个元素，二者之比约为 4·B_c/d：同一块配置下它是常数。n 增长时，Flash 的绝对节省按 n² 增长；而相对比值在本配置下从下方趋近 4·B_c/d ≈ 8×，不会越过这一上限：脚本还计入 Q/K/V/O 的 3nd 等低阶项，这些项在 Flash 总访问量中的占比随 n 增大而下降，故 n=1024、4096、16384 时比值依次为 5.0×→6.9×→7.7×，趋近本配置的 4·256/128 ≈ 8×。只有片上可容纳更大的 B_c（或 d 更小）时，这一相对上限才会提高。该估算只计 S/P 往返与 Q 重复扫描，用于说明量级，实际数值依赖内核实现与数据复用。\n\n反向传播采用重计算：不保存 [n, n] 的中间矩阵，只保存输出 O 与统计量 (m, ℓ)，反向时按需重新计算块内 S_ij 与 P_ij。于是显存从 O(n²) 降为 O(n·d)，代价是额外一遍前向计算。这是典型的以算力换显存与带宽，因为算力相对带宽更充裕。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 内核架构与数据流\n```diagram\nHBM: Q[n,d]  K[n,d]  V[n,d]  (仅输入与输出驻留)\n        │         │        │\n        ▼         ▼        ▼\n   ┌───────── 片上 SRAM (容量 M) ─────────┐\n   │  外层循环 j: 载入 K_j, V_j           │\n   │    内层循环 i: 载入 Q_i, 统计量 m,ℓ,O │\n   │      S_ij = Q_i·K_j^T/√d             │\n   │  online softmax 合并(重归一化)→ m,ℓ,O │\n   │      写回 O_i 与统计量到 HBM          │\n   └──────────────────┬───────────────────┘\n                      ▼\n        输出 O (已归一化) ──▶ [n,d]\n                      │\n                      ▼\n       反向: 用保存的 m,ℓ 重算块内 S_ij/P_ij\n```\n\n组件职责：内核融合把矩阵乘、缩放、掩码、softmax 与乘 V 放进同一个内核；SRAM 承载块内中间结果；HBM 只保存 Q/K/V、输出与统计量。数据流是双层循环，每个 K/V 块被读一次，每个 Q 块被扫描 T_c 次；统计量随 Q 块在 HBM 与 SRAM 之间往返但体积只有 O(n)。\n\n时序上，块内先算分数与块内 softmax，再按新基准加权合并并重新归一化；反向时利用前向保留的 (m, ℓ) 重算，避免任何 n² 级中间张量落盘。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 两段可运行验证\n第一段用纯 Python 实现标准注意力与分块注意力并比较输出；第二段估算两种实现的 HBM 访问字节数。\n\n```python\nimport math\n\ndef naive_attention(Q, K, V):\n    n, d = len(Q), len(Q[0])\n    out = []\n    for i in range(n):\n        s = [sum(Q[i][k] * K[j][k] for k in range(d)) / math.sqrt(d)\n             for j in range(n)]\n        m = max(s)\n        e = [math.exp(x - m) for x in s]\n        z = sum(e)\n        out.append([sum(e[j] * V[j][k] for j in range(n)) / z\n                    for k in range(d)])\n    return out\n\ndef flash_attention(Q, K, V, Br=4, Bc=4):\n    n, d = len(Q), len(Q[0])\n    m = [-1e30] * n\n    l = [0.0] * n\n    O = [[0.0] * d for _ in range(n)]\n    for j in range(0, n, Bc):\n        Kj, Vj = K[j:j+Bc], V[j:j+Bc]\n        for i in range(0, n, Br):\n            for ii in range(i, min(i + Br, n)):\n                s = [sum(Q[ii][k] * Kj[jj][k] for k in range(d)) / math.sqrt(d)\n                     for jj in range(len(Kj))]\n                mc = max(s)\n                e = [math.exp(x - mc) for x in s]\n                lc = sum(e)\n                oc = [sum(e[jj] * Vj[jj][k] for jj in range(len(Kj))) / lc\n                      for k in range(d)]        # 块内归一化输出\n                mn = max(m[ii], mc)\n                a, b = math.exp(m[ii] - mn), math.exp(mc - mn)\n                ln = a * l[ii] + b * lc\n                O[ii] = [(a * l[ii] * O[ii][k] + b * lc * oc[k]) / ln if ln else 0.0\n                         for k in range(d)]      # 每步重归一化\n                m[ii], l[ii] = mn, ln\n    return O\n\nif __name__ == '__main__':\n    import random\n    random.seed(7)\n    n, d = 12, 8\n    Q = [[random.gauss(0, 1) for _ in range(d)] for _ in range(n)]\n    K = [[random.gauss(0, 1) for _ in range(d)] for _ in range(n)]\n    V = [[random.gauss(0, 1) for _ in range(d)] for _ in range(n)]\n    a, b = naive_attention(Q, K, V), flash_attention(Q, K, V, Br=4, Bc=3)\n    err = max(abs(a[i][k] - b[i][k]) for i in range(n) for k in range(d))\n    print('max_abs_diff=%.3e' % err)\n```\n\n预期结果：max_abs_diff 在 1e-16 量级，说明分块大小取 Br=4、Bc=3（不与 n 整除，覆盖尾部块）时输出仍与朴素实现一致。这个实验直接验证 FlashAttention 的精确性。\n\n```python\ndef hbm_bytes(n, d, Bc, elem=2):\n    standard = 4 * n * n * elem + 3 * n * d * elem   # S 与 P 各一次写读\n    Tc = (n + Bc - 1) // Bc\n    flash = Tc * n * d * elem + 3 * n * d * elem + 2 * n * elem\n    return standard, flash, standard / flash\n\nif __name__ == '__main__':\n    for n in (1024, 4096, 16384):\n        s, f, r = hbm_bytes(n, 128, 256)\n        print('n=%d standard=%.1fMiB flash=%.1fMiB ratio=%.1fx'\n              % (n, s / 1024**2, f / 1024**2, r))\n```\n\n预期结果：n=4096 时标准实现约 131 MiB、分块实现约 19 MiB，比值约 6.9 倍；n 增到 16384 时比值升到约 7.7 倍后趋于平缓。该脚本是量级模型，忽略缓存与内核实现细节，用于说明 O(n²) 与 O(n²d²/M) 的增长差异。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地场景\n**长上下文训练**：显存从 O(n²) 降为 O(n·d)，使更大的序列长度与 batch 可行；配置重点是选择支持目标精度与掩码类型的内核版本，并留意重计算带来的额外算力开销。\n\n**推理预填充加速**：预填充阶段是算力受限的大 GEMM，但注意力中间张量的 HBM 往返仍是浪费；融合内核可缩短 TTFT。与分页 KV 布局配合时，需要内核支持按块表读取非连续 K/V。\n\n**超长序列的分布式扩展**：把分块思想与环状通信结合，可把 Q/K/V 块分布到多设备并重叠通信，这正是 [上下文并行](course:context-parallelism) 的基础；此时还要考虑 [GPU 架构](course:gpu-architecture) 中的存储层次与 [显存带宽](course:memory-bandwidth) 差异。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 精确性 | 与标准注意力数值等价 | 依赖 online softmax 的正确实现 | 误当作稀疏或近似算法 |\n| 显存 | 中间状态从 O(n²) 降为 O(n·d) | 反向需重算一遍前向 | 忽略重计算的算力成本 |\n| IO | HBM 访问降至 O(n²d²/M) | M 越小重复扫描越多 | 只比较 FLOPs 不看 IO |\n| 通用性 | 支持掩码、dropout、多精度变体 | 不同硬件需专门内核实现 | 假设任意算子都可融合 |\n\n适用边界：短序列下内核启动与分块开销可能盖过收益；解码阶段每步只有 1 个查询位置，瓶颈是读全长 KV，分块注意力的收益形态与训练/预填充不同，通常需要专门的解码内核。\n\n另一个实现层面的边界是掩码与变长序列：因果掩码使每个 Q 块只需处理不超过其位置范围的 K/V 块，能省掉一部分计算；但变长批次会打破规整的块划分，需要按长度分组或记录有效范围，否则内核会把 padding 位置也纳入统计，既浪费算力又污染 online softmax 的分母。工程上还要留意不同掩码类型（滑动窗口、文档边界）与内核支持矩阵的匹配，不能假设任意掩码都能免费融合。\n\n> **研究状态：** FlashAttention-3 引入异步执行与低精度（如 FP8）路径，其数值误差与加速效果依赖硬件代际和数据分布，属于仍在发展的工程方向；引用具体加速比应回查原文实验条件，涉及型号与规格的信息以最新官方资料为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**数学定义**：[自注意力](course:self-attention) 给出缩放点积注意力与因果掩码的完整推导，本课只改变其执行顺序与存储层次。\n\n**硬件依据**：[GPU 架构](course:gpu-architecture) 解释 SRAM/HBM 层次、带宽与算力之比，是 IO 感知设计成立的前提。\n\n**性能模型**：[显存带宽](course:memory-bandwidth) 提供带宽受限判断方法，可用于解释第 3 节的 IO 复杂度为何主导耗时。\n\n**横向扩展**：[上下文并行](course:context-parallelism) 把分块推广到多设备，用环状通信重叠替代单机 SRAM 分块。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：验证数值等价并量化 IO 复杂度的增长差异。\n\n步骤：1) 运行第一段脚本，把 Br/Bc 改成与 n 不整除的组合，确认误差仍在浮点量级；2) 移除 m 的维护（直接 exp），观察大分数下的上溢；3) 运行第二段脚本，把 Bc 从 64 增到 512，记录 Tc 与比值变化；4) 把 n 从 1024 增到 16384，观察标准实现字节数按平方增长而分块实现近似线性于 Tc×n。\n\n预期观察：块大小直接决定重复扫描次数；online softmax 的最大值维护是数值稳定的必要条件；序列越长，避免物化 n² 矩阵的收益越大。\n\n思考题一：为什么反向重算不算「浪费」？提示：比较 HBM 往返成本与额外一遍矩阵乘的算力成本。思考题二：解码阶段为何不能直接套用训练时的分块配置？自检要点是查询块只有 1 行，瓶颈变为读全长 K/V。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：FlashAttention 是近似算法吗？为什么？\n考察点：精确定位。回答要点：不是；它用 online softmax 逐块合并并维护最大值与指数和，数学上与标准 softmax 等价，只改变执行顺序与中间张量的存储层次。\n\n### 问题二：写出两种实现的 HBM 访问复杂度并解释 M 的作用。\n考察点：IO 推导。回答要点：标准 O(n·d + n²)，分块 O(n²·d²/M)；M 是片上 SRAM 容量，决定块大小与 Q 被重复扫描的次数 T_c = O(n·d/M)，M 越大 IO 越少。\n\n### 问题三：为什么反向传播要重计算？\n考察点：以算换存。回答要点：不保存 n² 级中间矩阵，只保存 O 与 (m, ℓ)，反向时重算块内分数；显存降为 O(n·d)，代价是额外一遍前向计算，而算力相对带宽更充裕。\n\n### 问题四：online softmax 的合并公式里 exp(m_old − m_new) 有什么作用？\n考察点：数值稳定。回答要点：把不同块的指数和拉到统一的最大值基准，避免上溢并保证合并结果等于全局 softmax；没有它，分块累加会随分数尺度漂移。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读《Attention Is All You Need》确认缩放点积注意力的定义，再读 FlashAttention 原始论文，重点看 IO 复杂度证明、分块算法与重计算部分；第 3 节的两个复杂度和第 4 节的架构图都以它为依据。\n\n接着读 FlashAttention-2，关注并行划分与工作分区如何减少非矩阵乘开销；再读 FlashAttention-3，看异步流水与低精度路径及其数值误差讨论，并对照第 7 节中标注的研究状态。\n\n然后读 Ring Attention，理解分块如何推广到跨设备环状通信；最后读 FlashInfer，了解面向推理服务的可组合内核与页式 KV 布局。\n\n阅读时把「精确性」「IO 复杂度」「硬件适配」三条线索分开；论文报告的加速比依赖具体 GPU 代际与序列长度，涉及型号与规格的信息请核对最新官方资料。"
+        }
+      ],
+      "related_courses": [
+        "self-attention",
+        "gpu-architecture",
+        "memory-bandwidth",
+        "context-parallelism"
+      ],
+      "references": [
+        {
+          "title": "Attention Is All You Need",
+          "url": "https://arxiv.org/abs/1706.03762",
+          "kind": "paper",
+          "note": "Transformer 原始论文，重点读缩放点积注意力定义与自回归掩码。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "NeurIPS 2022 论文，提出分块与重计算的 IO 感知精确注意力，重点读 IO 复杂度证明。"
+        },
+        {
+          "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+          "url": "https://arxiv.org/abs/2307.08691",
+          "kind": "paper",
+          "note": "优化并行划分与非 matmul 运算，重点读工作分区与 warp 级调度。"
+        },
+        {
+          "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision",
+          "url": "https://arxiv.org/abs/2407.08608",
+          "kind": "paper",
+          "note": "面向新架构的异步与低精度注意力，重点读生产者-消费者流水与 FP8 数值误差。"
+        },
+        {
+          "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+          "url": "https://arxiv.org/abs/2310.01889",
+          "kind": "paper",
+          "note": "分块注意力与环状通信重叠，重点读块级计算与通信重叠推导。"
+        },
+        {
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "url": "https://arxiv.org/abs/2501.01005",
+          "kind": "paper",
+          "note": "面向服务的注意力内核库，重点读页式 KV 布局与可组合内核设计。"
+        }
+      ]
+    },
+    {
+      "id": "speculative-decoding",
+      "title": "Speculative Decoding",
+      "title_zh": "投机解码",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 35,
+      "prerequisites": [
+        "autoregressive-generation",
+        "sampling-and-decoding"
+      ],
+      "tags": [
+        "投机解码",
+        "草稿模型",
+        "接受率",
+        "无损加速"
+      ],
+      "summary": "理解投机解码如何用一个便宜的草稿模型连续提出多个候选 Token，再由目标模型一次并行验证，推导接受率与期望加速比，并用可运行脚本验证修正采样的分布无偏性。",
+      "learning_objectives": [
+        "描述草稿-验证循环与每轮状态变化",
+        "推导接受率 α 与期望每轮生成 Token 数的关系",
+        "解释修正采样为何保持目标模型输出分布不变",
+        "用可运行脚本复现投机采样并估计加速比"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 草稿与验证\n投机解码（Speculative Decoding）用两个阶段打破逐 Token 的串行依赖：一个便宜的草稿模型（或额外解码头）自回归地快速提出 γ 个候选 Token，目标大模型用**一次**前向并行验证这 γ 个位置，接受从开头连续一致的最长前缀，并在第一个不一致处用修正采样补一个 Token。\n\n关键点在于验证是并行的：目标模型一次读取 γ 个位置的 KV 与权重，成本远低于 γ 次独立的单步解码，因为它本来就是带宽受限、权重读取被摊薄。一个具体例子：γ=5、每个候选的接受概率 α=0.8 时，平均每轮能产出约 (1−0.8⁶)/(1−0.8) ≈ 3.69 个 Token，而目标模型只做了 1 次并行验证。\n\n边界：本课讨论解码阶段的无损加速；采样策略本身见 [采样与解码策略](course:sampling-and-decoding)，自回归的因果约束见 [自回归生成](course:autoregressive-generation)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 串行依赖与带宽闲置\n解码每步只生成 1 个 Token，却必须把整份权重从显存读一遍，算术强度极低（见 [预填充与解码](course:prefill-and-decode) 的带宽模型）。GPU 的矩阵乘单元在等待权重搬运时大量闲置，而下一步又必须等这一步的采样结果，形成无法用单个请求内部并行消除的串行链。\n\n常规组批用不同请求填满矩阵乘的行，但需要足够并发，且会拉长 KV 读取；量化降低权重字节数，但会引入精度损失。投机解码提供第三条路：用廉价计算把多个顺序位置打包成一次并行验证，且**不改变输出分布**，这是它与近似采样、提前退出之类方法有失真的本质区别。\n\n失败模式包括：草稿与目标分布差距过大导致接受率极低，草稿开销反而拖慢整体；γ 设得过大使验证批次膨胀、拒绝后的浪费上升；以及在高温采样下草稿难以对齐，收益下降。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 接受-修正采样与期望加速\n设目标模型分布为 p，草稿分布为 q，每轮提出 γ 个候选 x₁…x_γ。对每个候选独立地以概率 min(1, p(x)/q(x)) 接受；遇到第一个拒绝位置 i 时，从修正分布中采样一个 Token：\n\n```math\n\\begin{aligned} &p_residual(x) = \\operatorname{max}(0, p(x) - q(x)) / \\sum _y \\operatorname{max}(0, p(y) - q(y)) &\\operatorname{min}(1, p(x)/q(x)) = 1          \\text{当}q(x) \\le  p(x) &\\operatorname{min}(1, p(x)/q(x)) = p(x)/q(x)  \\text{当}q(x) > p(x) \\end{aligned}\n```\n\n符号解释：p(x) 是目标模型给候选 x 的概率，q(x) 是草稿模型的概率；第一式是拒绝后用于补位的归一化残差分布；后两式是接受概率。直觉是：草稿多给的概率被「剪掉」，少给的部分由残差分布补上，两者相加恰好还原 p，因此最终输出分布在数学上与目标模型逐 Token 采样一致（无偏）。这要求接受判定与修正采样严格配对，不能只做贪心比较。\n\n若把单个候选的接受概率简记为 α（α 可理解为 p 与 q 的一致程度），则每轮生成的 Token 数为：\n\n```math\n\\begin{aligned} &E[tokens_per_round] = \\sum _{k=1..\\gamma } \\alpha ^k + (1 - \\alpha ^\\gamma ) = (1 - \\alpha ^{(\\gamma +1)}) / (1 - \\alpha ) &Speedup \\approx  E[tokens_per_round] / (1 + \\gamma  \\times  c) \\end{aligned}\n```\n\n符号解释：α^k 是前 k 个候选全部被接受的概率，Σα^k 是连续接受前缀的期望长度；最后一项 (1−α^γ) 是发生拒绝后由修正采样补出的 1 个 Token 的概率权重；c 是单个草稿 Token 成本相对一次目标模型验证的成本比；分母表示每轮消耗「1 次验证 + γ 次草稿」的相对成本。\n\n数值例子：α=0.8、γ=5 时 E ≈ 3.69；取 c=0.05，则加速比约 3.69/1.25 ≈ 2.95 倍。若 α 降到 0.4，E ≈ 1.66，同样 γ 下加速比降到约 1.33 倍，说明接受率比 γ 更关键。实际收益还依赖验证内核能否高效处理 γ 个位置与树状候选。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 循环与状态\n```diagram\n当前 KV 状态 ──▶ 草稿模型自回归生成 γ 个候选 + q(·)\n                        │\n                        ▼\n        目标模型一次并行验证 [x₁..x_γ] → p(·) 各位置\n                        │\n                        ▼\n        逐个比较 min(1, p/q) ──▶ 接受最长连续前缀\n              ┌───────────────┴───────────────┐\n              ▼                               ▼\n     全接受: 追加 γ 个 Token          第 i 个拒绝: 修正采样补 1 个\n              │                               │\n              └───────────────┬───────────────┘\n                              ▼\n                 更新目标 KV 与草稿状态 → 下一轮\n```\n\n组件职责：草稿模型负责快速提案并给出 q；目标模型一次前向给出各位置的 p；验证器执行接受判定与修正采样；运行时负责把被接受位置的 K/V 追加进缓存，并丢弃被拒绝位置及其之后的候选状态。\n\n状态变化：每轮目标模型的 KV 长度从 s 增加到 s +（接受数 + 1）；草稿状态必须与目标状态同步回退到同一长度，否则下一轮提案基于错误历史。树状候选（Medusa、EAGLE 等）会把线性链换成树，用树注意力一次验证多条分支，但状态回退逻辑相同。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的投机采样\n下面用纯标准库在离散分布上模拟投机采样，并统计输出频率与直接采样的偏差。\n\n```python\nimport random\n\ndef normalize(d):\n    z = sum(d.values())\n    return {k: v / z for k, v in d.items()}\n\ndef sample(dist):\n    r, acc = random.random(), 0.0\n    for k, v in dist.items():\n        acc += v\n        if r <= acc:\n            return k\n    return list(dist)[-1]\n\ndef speculative_step(p, q, gamma):\n    accepted = []\n    for _ in range(gamma):\n        x = sample(q)\n        a = min(1.0, p.get(x, 0.0) / q.get(x, 1e-9))\n        if random.random() < a:\n            accepted.append(x)\n        else:\n            residual = normalize({k: max(0.0, p.get(k, 0) - q.get(k, 0))\n                                 for k in p})\n            accepted.append(sample(residual))\n            return accepted, True\n    return accepted, False\n\nif __name__ == '__main__':\n    random.seed(11)\n    keys = [0, 1, 2, 3, 4]\n    p = normalize({k: (k + 1) ** 1.5 for k in keys})\n    q = normalize({k: (k + 1) ** 1.5 + (0.3 if k % 2 else -0.2) for k in keys})\n    direct, spec, rounds = [], [], 4000\n    for _ in range(rounds):\n        direct.append(sample(p))\n        got, _ = speculative_step(p, q, 4)\n        spec.extend(got)\n    print('direct', {k: round(direct.count(k) / rounds, 3) for k in keys})\n    print('spec  ', {k: round(spec.count(k) / len(spec), 3) for k in keys})\n    print('tokens/round=%.3f' % (len(spec) / rounds))\n```\n\n预期结果：direct 与 spec 的各 Token 频率在千分之几内一致（蒙特卡洛误差），tokens/round 约为 3.9。实验要点是：即使 q 与 p 不完全相同，修正采样仍还原 p 的分布；若把残差分布换成「直接取 p 的采样」或省略修正步骤，频率会出现可见偏差。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地场景\n**低并发在线聊天**：并发不足以靠组批摊薄权重读取时，投机解码几乎是唯一能降低单请求 TPOT 的无损手段；配置上选 α 高的草稿（同系列小模型或 EAGLE 式特征草稿），γ 取 4～8。\n\n**贪心/低温生成**：接受率高，收益最明显；可放宽验证开销，用树状候选扩大每轮命中数。高温创意写作下 α 下降，应动态调小 γ 或关闭投机。\n\n**与测试时计算配合**：把额外算力花在「提议多个候选再验证」上，与 [测试时计算](course:test-time-compute) 的思想相近但目标不同——后者追求答案质量，前者追求分布不变下的速度；指标仍看 [每输出 Token 时间](course:tpot)。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 分布 | 理论上无损、与 p 一致 | 需严格的接受与修正配对 | 只做贪心比较当作无损 |\n| 延迟 | 摊薄权重读取，降低 TPOT | 草稿模型/解码头额外开销 | α 很低时仍强行开启 |\n| 参数 | γ 与草稿尺寸可调 | 最优值随温度与任务变化 | 固定 γ 不随接受率调整 |\n| 实现 | 与现有 KV 缓存兼容 | 状态回退与树注意力复杂 | 拒绝后未清理草稿状态 |\n\n适用边界：高并发且组批已把 GPU 喂满时，投机带来的额外验证计算会与吞吐竞争；显存紧张时草稿权重与树候选缓冲也是负担。\n\n> **研究状态：** 各类草稿方案（独立小模型、多头解码、特征层自回归）报告的最优 γ 与加速比差异很大，且高度依赖温度、任务与硬件，属于活跃的工程研究方向；论文数值需回查实验条件，不宜当作普适常数。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**采样基础**：[采样与解码策略](course:sampling-and-decoding) 给出温度、top-k、top-p 等分布变换，它们直接影响 α 与残差分布的形态。\n\n**约束来源**：[自回归生成](course:autoregressive-generation) 解释因果掩码与逐步依赖，说明为何必须用并行验证绕过串行链。\n\n**指标**：[每输出 Token 时间](course:tpot) 是评估投机解码收益的主指标，应看 P50 与 P99 而非平均值。\n\n**邻近思路**：[测试时计算](course:test-time-compute) 同样使用额外推理算力，但以质量为目标；本课保证分布不变、以速度为目标。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：验证分布无偏性并测量接受率对 tokens/round 的影响。\n\n步骤：1) 运行脚本，记录 direct 与 spec 的频率差；2) 把 q 改成与 p 完全相同，观察 tokens/round 接近 γ+1 的量级；3) 把 q 改成均匀分布，观察频率仍无偏但 tokens/round 显著下降；4) 把 γ 从 4 增到 12，记录收益何时饱和。\n\n预期观察：分布一致性不随 q 变化，但速度收益随 α 变化；γ 超过一定值后，被拒绝的候选增多、收益饱和甚至倒退。\n\n思考题一：为什么拒绝后必须补一个 Token 而不是直接结束本轮？提示：考虑每轮至少推进一个位置，以及残差分布如何补齐概率质量。思考题二：贪心解码下接受率如何计算？自检要点是 p、q 退化为确定性 argmax，一致即接受。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：投机解码为什么是无损的？\n考察点：修正采样。回答要点：以 min(1, p/q) 接受，拒绝时从归一化残差 max(0, p−q) 采样，两者叠加还原目标分布 p；因此输出分布与逐 Token 采样一致，不是近似。\n\n### 问题二：写出期望每轮 Token 数并解释接受率的作用。\n考察点：推导。回答要点：(1−α^(γ+1))/(1−α)；α 越高收益越大，α 接近 0 时退化为每轮 1 个 Token，草稿开销反而成为负担。\n\n### 问题三：目标模型的验证为什么可以并行？\n考察点：与带宽模型联系。回答要点：γ 个候选位置组成一次前向，共享同一份权重读取，把多个矩阵乘向量合并为矩阵乘矩阵；解码本来的瓶颈是读权重，验证只是提高算术强度。\n\n### 问题四：拒绝发生时需要清理哪些状态？\n考察点：工程细节。回答要点：丢弃第一个拒绝位置及其之后的候选 K/V，把草稿状态回退到与目标模型一致的长度，并追加修正采样得到的新 Token 状态。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读《Fast Inference from Transformers via Speculative Decoding》，重点看接受率与期望加速比的推导，对应第 3 节公式；再读《Accelerating Large Language Model Decoding with Speculative Sampling》，重点看分布无偏性证明与修正采样步骤，用它核对第 5 节脚本的正确性。\n\n接着读 Medusa 与 EAGLE，分别关注多解码头的树状候选与特征层自回归草稿；对照第 4 节的线性链，思考树注意力如何改变验证与状态回退。\n\n最后把四篇的加速比放在一起比较：它们使用的模型、温度、任务与硬件并不相同，属于有证据边界的工程实证；引用具体数值前请回查原文实验条件。"
+        }
+      ],
+      "related_courses": [
+        "sampling-and-decoding",
+        "autoregressive-generation",
+        "tpot",
+        "test-time-compute"
+      ],
+      "references": [
+        {
+          "title": "Fast Inference from Transformers via Speculative Decoding",
+          "url": "https://arxiv.org/abs/2211.17192",
+          "kind": "paper",
+          "note": "投机解码原始论文之一，重点读接受率与期望加速比推导。"
+        },
+        {
+          "title": "Accelerating Large Language Model Decoding with Speculative Sampling",
+          "url": "https://arxiv.org/abs/2302.01318",
+          "kind": "paper",
+          "note": "给出投机采样与分布无偏性证明，重点读修正采样步骤。"
+        },
+        {
+          "title": "Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads",
+          "url": "https://arxiv.org/abs/2401.10774",
+          "kind": "paper",
+          "note": "多解码头树状候选，重点读树注意力与典型接受率。"
+        },
+        {
+          "title": "EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty",
+          "url": "https://arxiv.org/abs/2401.15077",
+          "kind": "paper",
+          "note": "特征层自回归草稿，重点读草稿模型设计与加速实验。"
+        }
+      ]
+    },
+    {
+      "id": "quantization",
+      "title": "Quantization",
+      "title_zh": "量化总览",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 30,
+      "prerequisites": [
+        "neural-networks"
+      ],
+      "tags": [
+        "量化",
+        "仿射映射",
+        "校准",
+        "INT8"
+      ],
+      "summary": "建立量化的统一框架：仿射映射、对称与非对称、逐张量/逐通道/分组粒度与训练后量化流程，推导误差界与显存带宽账本，并用可运行脚本比较不同粒度的量化误差。",
+      "learning_objectives": [
+        "写出仿射量化与反量化公式并逐符号解释",
+        "区分对称、非对称与不同量化粒度的误差来源",
+        "推导量化误差界与权重/激活的字节账本",
+        "用可运行脚本测量粒度与校准对误差的影响"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 用低精度表示实数\n量化（Quantization）把浮点权重或激活映射到低位宽整数（如 INT8、INT4），在推理前或推理时反量化回计算所用精度。最常用的是仿射（affine）量化，它把一段浮点区间线性映射到整数区间。\n\n一个具体数字：70 亿参数模型以 FP16 存储权重约 14 GB；若权重压到 INT4，权重体积约 3.5 GB，加上每组缩放因子后仍远小于 14 GB。显存与带宽同时下降，这正是量化能同时改善容量与解码速度的原因。\n\n边界：本课给出统一框架与误差分析；只压权重的工程方案见 [仅权重量化](course:weight-only-quantization)，权重与激活同时低精度见 [激活量化](course:activation-quantization)，量化基础上的低秩微调见 [QLoRA](course:qlora)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 容量、带宽与算力三重压力\n大模型推理的许多瓶颈都指向同一个变量：字节数。权重常驻显存决定单卡能否放下；解码每步读取整份权重，字节数直接决定 TPOT；低精度矩阵乘单元还能提供更高的峰值算力。不量化时，扩大模型或并发只能靠更多显卡与并行切分。\n\n第二个痛点是激活离群值：Transformer 中少数特征维度会出现数量级大于其余维度的激活值，直接用全局最大值定标会把绝大多数值压到极少的整数格点上，误差爆炸。第三个痛点是缺乏可复现的评估口径：只看权重压缩比而不测下游任务质量或数值误差，容易得到「显存省了但不能用」的结果。\n\n失败模式包括：用随机数据而非真实分布校准；把缩放因子也按极低精度存储导致二次误差；以及忽略反量化开销，使低精度矩阵乘的收益被转换成本吃掉。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 仿射映射、粒度与误差界\n设浮点值 x，量化位宽 b，整数区间 [q_min, q_max]（非对称 INT8 常取 [0, 255]，对称常取 [−127, 127]）：\n\n```math\n\\begin{aligned} &s = (x_max - x_min) / (q_max - q_min)          (\\text{缩放因子)} &z = \\operatorname{round}(q_min - x_min / s)                   (\\text{零点, 对称时}z = 0) &q = \\operatorname{clip}(\\operatorname{round}(x / s) + z, q_min, q_max) &\\hat{x} = s \\times  (q - z)                                (\\text{反量化)} \\end{aligned}\n```\n\n符号解释：s 是每个整数格点代表的浮点跨度；z 使浮点 0 恰好落在某个整数上，对含零的填充与padding 很重要；clip 把越界值截断；round 是舍入；x̂ 是反量化后的近似值。直觉：量化就是「定标 + 取整」，取整必然丢失 s/2 以内的小数部分。\n\n对未发生截断的值，舍入误差满足：\n\n```math\n\\begin{aligned} &|x - \\hat{x}| \\le  s / 2 = (x_max - x_min) / (2 \\times  (2^b - 1)) &\\text{相对误差随动态范围}R = (x_max - x_min) \\text{增大而线性增大} \\end{aligned}\n```\n\n数值例子：INT8 非对称、区间 [−1, 1] 时 s = 2/255 ≈ 0.00784，误差界约 0.00392；若出现一个 100 倍的离群值使区间变成 [−100, 100]，s ≈ 0.784，误差界放大 100 倍。这就是离群值必须用分组粒度或混合精度处理的定量理由。\n\n粒度是控制 R 的主要手段：逐张量（per-tensor）整个矩阵共用一个 s；逐通道（per-channel）每个输出通道一组 s；分组（per-group，如每 128 个元素）在两者之间折中。开销上，额外缩放因子的字节数约为 (元素数 / 组大小) × s 的字节数。\n\n流程上，训练后量化（PTQ）用少量校准数据统计 x_min/x_max 或更优的截断阈值，再固定 s 与 z；量化感知训练（QAT）则在训练中模拟取整。字节账本为：权重 b·P/8 字节，激活与 KV 若同步量化也按各自元素数乘 b/8；解码每步权重读取从 2P 降为 (b/8)·P。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 量化流水线\n```diagram\n浮点权重/激活 ──▶ 校准数据统计(按张量/通道/分组)\n                        │\n                        ▼\n              确定 s, z 与截断阈值\n                        │\n                        ▼\n         q = clip(round(x/s)+z) ──▶ 低精度存储\n                        │\n                        ▼\n        低精度矩阵乘(INT8/FP8/INT4 张量核)\n                        │\n                        ▼\n        反量化/累加到高精度 ──▶ 输出 + 误差评估\n```\n\n组件职责：校准只跑一次且离线完成；量化器把浮点张量写成低位宽整数并保存缩放因子；低精度内核执行矩阵乘；累加通常用更高精度以避免溢出；评估环节用数值误差与下游任务指标共同把关。\n\n数据流的一个要点：权重可以离线量化，激活必须在线量化，因此激活路径上的校准与缩放计算会进入关键路径，这也是 [激活量化](course:activation-quantization) 比 [仅权重量化](course:weight-only-quantization) 更难的原因。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的量化误差实验\n下面用纯标准库实现仿射量化并比较不同粒度在含离群值数据上的误差。\n\n```python\nimport math, random\n\ndef affine_quant(vals, bits=8, symmetric=False):\n    lo, hi = min(vals), max(vals)\n    if symmetric:\n        m = max(abs(lo), abs(hi))\n        lo, hi = -m, m\n    qmin, qmax = (-(2 ** (bits - 1) - 1), 2 ** (bits - 1) - 1) if symmetric else (0, 2 ** bits - 1)\n    s = (hi - lo) / (qmax - qmin) if hi > lo else 1.0\n    z = round(qmin - lo / s) if not symmetric else 0\n    q = [max(qmin, min(qmax, round(x / s) + z)) for x in vals]\n    return [s * (v - z) for v in q], s, z\n\ndef mse(a, b):\n    return sum((x - y) ** 2 for x, y in zip(a, b)) / len(a)\n\ndef quantize_groups(vals, group, bits=8):\n    out = []\n    for i in range(0, len(vals), group):\n        rec, _, _ = affine_quant(vals[i:i+group], bits, True)\n        out.extend(rec)\n    return out\n\nif __name__ == '__main__':\n    random.seed(3)\n    vals = [random.gauss(0, 1) for _ in range(512)]\n    vals[7] = 80.0                      # 注入一个离群值\n    for name, rec in (('per-tensor', affine_quant(vals, 8, True)[0]),\n                      ('group-128', quantize_groups(vals, 128, 8)),\n                      ('group-32', quantize_groups(vals, 32, 8))):\n        print(name, 'mse=%.6f' % mse(vals, rec))\n```\n\n预期结果：per-tensor 的 MSE 明显最大（因离群值把 s 拉大），group-128 显著改善，group-32 进一步降低误差但缩放因子数量增加 4 倍。实验把第 3 节「误差界随动态范围线性增大」变成可测量结论。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**单卡部署大模型**：优先权重量化到 4-bit 分组粒度，把权重压进显存；解码时在核内反量化到 FP16 计算，权重读取量下降但激活仍是高精度，配置重点见 [仅权重量化](course:weight-only-quantization)。\n\n**高吞吐服务**：在支持低精度张量核的硬件上做 W8A8，让矩阵乘本身也走 INT8/FP8；需要校准集与离群值处理，配置重点见 [激活量化](course:activation-quantization)。\n\n**微调与适配器**：把基座权重量化后冻结，只训练低秩适配器，显存账本中权重项变为 b·P/8 而梯度与优化器状态只覆盖适配器，见 [QLoRA](course:qlora)。监控时结合 [显存占用](course:vram-usage) 核对各项。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 显存 | 权重体积按位宽成比例下降 | 缩放因子与反量化缓冲占额外空间 | 只看压缩比不看总账本 |\n| 带宽 | 解码权重读取量下降 | 反量化开销进入关键路径 | 假设带宽收益等于压缩比 |\n| 精度 | 分组粒度可控误差 | 离群值敏感，需校准 | 用随机数据校准 |\n| 算力 | 低精度张量核峰值更高 | 硬件需支持对应格式 | 在不支持的核上强行使用 |\n\n适用边界：极小模型或本就算力受限的预填充阶段，量化收益有限；某些算子（归一化、softmax、残差累加）通常仍保持高精度，因此整体加速小于纯矩阵乘的理论上限。\n\n> **研究状态：** 不同模型对 4-bit 甚至更低位宽的敏感度差异很大，公开结果多为特定模型与任务上的实测；关于极低位宽下的质量边界仍有争议，引用具体精度损失数字前应回查实验条件。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**权重路径**：[仅权重量化](course:weight-only-quantization) 把本课的仿射映射用于离线权重压缩，重点是分组粒度、显著权重保护与核内反量化。\n\n**激活路径**：[激活量化](course:activation-quantization) 处理在线激活的离群值，涉及缩放因子迁移与低精度矩阵乘格式。\n\n**容量核算**：[显存占用](course:vram-usage) 把权重、激活、KV 与框架开销放进同一账本，用于验证压缩后的实际收益。\n\n**训练侧应用**：[QLoRA](course:qlora) 在量化基座上训练低秩适配器，是本课字节账本在微调场景的延伸。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：量化误差随动态范围与粒度变化的定量观察。\n\n步骤：1) 运行脚本，记录三种粒度的 MSE；2) 把离群值从 80 改成 8、再改成 0，观察 per-tensor 与分组方案的差距如何收窄；3) 把 bits 从 8 降到 4，记录 MSE 的放大倍数并与 s/2 的误差界对照；4) 统计 group-32 相比 group-128 多出多少缩放因子，估算额外字节数。\n\n预期观察：位宽每降 1 bit，s 约翻倍、误差界约翻倍；离群值越大，细粒度的收益越明显；粒度越细，缩放因子开销越大。\n\n思考题一：为什么对称量化常把整数区间取 [−127, 127] 而不是 [−128, 127]？提示：考虑零点为 0 时的对称性与溢出。思考题二：若 KV 缓存也量化，主要收益来自容量还是带宽？自检要点是解码每步读取全长 K/V。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：写出仿射量化公式并解释零点 z 的作用。\n考察点：基础定义。回答要点：q = clip(round(x/s)+z)，x̂ = s(q−z)，s = (x_max−x_min)/(q_max−q_min)；z 使浮点 0 对齐到某个整数，对 padding 与含零计算重要，对称量化可令 z=0。\n\n### 问题二：离群值为什么会毁掉量化精度？\n考察点：误差界。回答要点：s 由 x_max−x_min 决定，误差界为 s/2；单个大离群值把动态范围拉大，使绝大多数值只占极少整数格点，误差线性放大。\n\n### 问题三：逐张量、逐通道、分组粒度如何权衡？\n考察点：工程选择。回答要点：逐张量开销最小但误差大；逐通道对每个输出通道单独定标，误差小且硬件友好；分组折中但缩放因子更多，需在误差与元数据/反量化开销间取平衡。\n\n### 问题四：为什么量化常不用于归一化和残差累加？\n考察点：数值敏感。回答要点：这些算子对数值范围与精度敏感，且占比小；保持高精度可避免误差累积，代价仅是少量额外转换。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读量化综述《A Survey of Quantization Methods for Efficient Neural Network Inference》，重点看对称/非对称量化、校准与粒度的章节，它对应第 3 节公式与第 7 节表格；不必深入到训练部分的全部细节。\n\n再读 LLM.int8()，重点看离群特征如何被识别并用混合精度分解处理，用它解释第 2 节的痛点与第 5 节实验中离群值的影响；接着读 GPTQ，关注逐列量化与误差补偿如何把位宽压到更低，可作为 [仅权重量化](course:weight-only-quantization) 的预习。\n\n最后查 TensorRT-LLM 官方文档，核对当前支持的量化格式与内核组合。格式支持矩阵与硬件代际相关，属于易变信息，请以最新官方资料为准。"
+        }
+      ],
+      "related_courses": [
+        "weight-only-quantization",
+        "activation-quantization",
+        "vram-usage",
+        "qlora"
+      ],
+      "references": [
+        {
+          "title": "A Survey of Quantization Methods for Efficient Neural Network Inference",
+          "url": "https://arxiv.org/abs/2103.13630",
+          "kind": "paper",
+          "note": "量化综述，重点读对称/非对称量化、校准与量化粒度章节。"
+        },
+        {
+          "title": "LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale",
+          "url": "https://arxiv.org/abs/2208.07339",
+          "kind": "paper",
+          "note": "混合精度分解处理离群特征，重点读离群值阈值与两路矩阵乘。"
+        },
+        {
+          "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+          "url": "https://arxiv.org/abs/2210.17323",
+          "kind": "paper",
+          "note": "基于近似二阶信息的训练后量化，重点读逐列量化与误差补偿。"
+        },
+        {
+          "title": "TensorRT-LLM Documentation",
+          "url": "https://nvidia.github.io/TensorRT-LLM/",
+          "kind": "docs",
+          "note": "NVIDIA 官方推理引擎文档，重点读量化支持矩阵与 in-flight batching。"
+        }
+      ]
+    },
+    {
+      "id": "weight-only-quantization",
+      "title": "Weight-only Quantization",
+      "title_zh": "仅权重量化",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "quantization"
+      ],
+      "tags": [
+        "仅权重量化",
+        "W4A16",
+        "GPTQ",
+        "AWQ"
+      ],
+      "summary": "理解仅权重量化为何特别契合自回归解码：把权重离线压到 4-bit 并在核内反量化，用二阶误差补偿与激活感知缩放保住精度，同时给出字节账本、带宽模型与可运行误差实验。",
+      "learning_objectives": [
+        "解释 W4A16 路径与解码带宽受限的关系",
+        "写出分组量化与缩放因子的字节账本",
+        "说明 GPTQ 式误差补偿与 AWQ 式显著权重保护的区别",
+        "用可运行脚本比较不同分组与缩放策略的量化误差"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 只压权重的路径\n仅权重量化（Weight-only Quantization）只把模型权重量化为低精度整数存储，激活在计算时仍保持 FP16/BF16。典型记号 W4A16 表示权重 4-bit、激活 16-bit：权重以 INT4 常驻显存，矩阵乘前在内核里按组反量化为高精度，再与高精度激活相乘。\n\n一个具体数字：70 亿参数模型 FP16 权重约 14 GB；INT4 权重约 3.5 GB，若每 128 个权重共用一个 FP16 缩放因子，额外元数据约 7e9/128 × 2 字节 ≈ 109 MB，总量仍约 3.6 GB，压缩近 4 倍。解码每步要读完整权重，因此权重字节数下降几乎直接反映在 [显存带宽](course:memory-bandwidth) 压力上。\n\n边界：通用仿射量化公式与粒度定义见 [量化总览](course:quantization)；权重与激活同时低精度的路径见 [激活量化](course:activation-quantization)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么先动权重\n自回归解码是带宽受限的：每步只算 1 个位置，却要读整份权重，算术强度约为 O(batch)，远低于硬件脊点。于是减少权重字节数比提升峰值算力更有效，而激活张量体积很小，压它收益有限。\n\n第二个动因是离线可行性。权重在部署前固定，可以用校准集花较长时间搜索最优缩放与误差补偿；激活随输入变化，必须在线量化并进入关键路径，还要处理动态离群值。把两者解耦后，仅权重量化能在不改动推理内核数值语义的前提下获得大部分带宽收益。\n\n失败模式：分组过大使少数大权重主导缩放因子，导致整组精度下降；忽略核内反量化开销，使理论带宽收益无法兑现；以及在不支持低精度反量化指令的硬件上，转换成本反而成为新瓶颈。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 分组量化、误差补偿与带宽模型\n沿用仿射量化 q = clip(round(x/s)+z)，仅权重量化通常采用对称分组量化：每组 g 个权重共享一个缩放因子 s_g = max(|w|)/q_max（q_max = 2^(b−1)−1），零点为 0。\n\n```math\n\\begin{aligned} &Weight_bytes = P \\times  b / 8 + (P / g) \\times  bytes_per_scale &Decode_weight_bytes \\approx  P \\times  b / 8 + (P / g) \\times  bytes_per_scale &T_decode \\approx  \\operatorname{max}(Decode_weight_bytes / B_eff + T_dequant, 2P / C_eff) \\end{aligned}\n```\n\n符号解释：P 是参数量，b 是位宽，g 是组大小，bytes_per_scale 通常为 2；B_eff 是有效带宽，C_eff 是有效算力，T_dequant 是核内反量化与累加开销。第一式是总字节账本，第二式说明解码每步读取量与之相同，第三式把耗时写成带宽项与算力项的较大者。直觉：权重压 4 倍，带宽项近似压 4 倍，但 T_dequant 不会随位宽下降，因此实际加速小于 4 倍。\n\n数值例子：P=7e9、b=4、g=128、bytes_per_scale=2 时，权重 3.5 GB、缩放因子约 0.109 GB，总读取约 3.61 GB；相比 14 GB 的 FP16，带宽项约降为 1/3.9。若 B_eff = 2 TB/s，则理论权重读取约 1.8 ms，而反量化与内核开销会把它推高到若干毫秒量级；具体数值依赖硬件与内核实现。\n\n两类保精度方法思路不同。GPTQ 把量化看成逐列的扰动问题，用近似二阶信息（Hessian 的逆）决定每列量化顺序，并把已量化列的误差补偿到未量化列：\n\n```math\n\\delta _F = - (w_F - quant(w_F)) \\times  [H_FF]^-1 \\cdot  H_F,:   (\\text{误差补偿到剩余列)}\n```\n\n其中 w_F 是已量化的权重子集，H 是校准数据上估计的二阶矩阵，δ_F 是施加到剩余全精度列上的修正量；直觉是让整层输出误差而非单个权重误差最小。AWQ 则从激活分布出发，认为少数「显著权重」对应激活幅值大的通道，先按通道缩放再量化：\n\n```math\ns_c = (\\operatorname{mean} |X_c|)^\\alpha ,  W'_c = W_c \\times  s_c,  X'_c = X_c / s_c\n```\n\n符号解释：X_c 是第 c 个输入通道的激活统计，α 是迁移强度（通常在校准集上搜索），把激活的量化难度按比例转移到权重侧；因为 W'·X' = W·X，数学上等价但两侧的动态范围更均衡。α 越大越保护显著通道，但权重侧动态范围也越大，需要搜索而非固定。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 离线量化与在线内核\n```diagram\n校准集 ──▶ 统计激活/二阶信息 ──▶ 分组与缩放搜索\n                                      │\n                                      ▼\n             离线量化: INT4 权重 + 每组 scale(FP16)\n                                      │\n                                      ▼\nDecode 步: 读入 INT4 块 + scale ──▶ 核内反量化到 FP16\n                                      │\n                                      ▼\n             高精度激活 × 反量化权重 ──▶ 累加(FP32/FP16)\n                                      │\n                                      ▼\n                        输出 + 下一层 / 下一 Token\n```\n\n组件职责：离线阶段只跑一次，产出压缩权重与元数据；在线内核按块加载 INT4 与缩放因子，在寄存器或共享内存中反量化，再执行矩阵乘向量；累加保持高精度以避免低精度舍入累积。\n\n数据流的关键约束是「反量化不能落回显存」：一旦把反量化后的 FP16 权重写回 HBM，带宽收益立刻消失。因此这类方案依赖融合内核，把解压与乘加放在同一次读取里完成。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的分组量化与 AWQ 式缩放\n下面用纯标准库比较分组大小与通道缩放对权重误差的影响。\n\n```python\nimport random, math\n\ndef sym_quant(vals, bits=4):\n    qmax = 2 ** (bits - 1) - 1\n    s = max(abs(v) for v in vals) / qmax or 1.0\n    q = [max(-qmax, min(qmax, round(v / s))) for v in vals]\n    return [qi * s for qi in q], s\n\ndef group_quant(W, group, bits=4):\n    out, scales = [], 0\n    for row in W:\n        rec = []\n        for i in range(0, len(row), group):\n            r, _ = sym_quant(row[i:i+group], bits)\n            rec.extend(r)\n            scales += 1\n        out.append(rec)\n    return out, scales\n\ndef err(W, R):\n    return sum((a - b) ** 2 for x, y in zip(W, R) for a, b in zip(x, y)) / sum(len(x) for x in W)\n\ndef weighted_err(W, R, act):\n    return sum(act[c] * (W[i][c] - R[i][c]) ** 2\n               for i in range(len(W)) for c in range(len(W[0]))) / sum(len(x) for x in W)\n\ndef awq_scale(W, act, alpha=0.5):\n    # 按输入通道幅值缩放权重列，等价变换后再量化\n    d = len(W[0])\n    s = [max(1e-6, act[c]) ** alpha for c in range(d)]\n    Wp = [[W[i][c] * s[c] for c in range(d)] for i in range(len(W))]\n    return Wp, s\n\nif __name__ == '__main__':\n    random.seed(5)\n    W = [[random.gauss(0, 1) for _ in range(64)] for _ in range(64)]\n    act = [abs(random.gauss(0, 1)) for _ in range(64)]\n    act[3] = 40.0                      # 显著通道\n    for g in (256, 64, 32):\n        rec, n = group_quant(W, g)\n        print('group=', g, 'scales=', n, 'mse=%.5f' % err(W, rec))\n    base, _ = group_quant(W, 64)\n    print('baseline weighted_err=%.5f' % weighted_err(W, base, act))\n    Wp, s = awq_scale(W, act)\n    rec, _ = group_quant(Wp, 64)\n    back = [[rec[i][c] / s[c] for c in range(64)] for i in range(64)]\n    print('awq weighted_err=%.5f' % weighted_err(W, back, act))\n```\n\n预期结果：本例中 W 为 64×64，group=256 与 64 都覆盖整行、MSE 同为 0.01154，只有 group=32 才把每行分成两组并把 MSE 降到 0.00936，缩放因子数也由 64 增到 128。按激活幅值加权的误差上，基线约 0.017，简化 AWQ 缩放后反而升到约 0.068：说明缩放必须与量化粒度和目标函数配套，仅套用公式不会自动改善误差。实验把第 3 节的两类保精度思路变成可观测、也可证伪的数值。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**单卡/边缘部署**：优先 W4A16，组大小取 32～128，使权重与 KV 一起塞进显存；重点是压缩比与质量损失的平衡，而不是峰值算力。\n\n**低并发在线推理**：并发小、组批不足时，解码带宽主导，权重压缩直接降低 [显存带宽](course:memory-bandwidth) 压力与 TPOT；需选择有融合反量化内核的运行时。\n\n**量化基座上的微调**：把 4-bit 权重冻结，只训练适配器，见 [QLoRA](course:qlora)；此时权重不更新，离线量化只需做一次。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 带宽 | 权重读取按位宽下降 | 反量化开销与缩放因子抵消部分收益 | 把压缩比当成加速比 |\n| 精度 | 分组与二阶补偿可控 | 需校准集与较长离线处理 | 用与部署分布不符的校准数据 |\n| 兼容 | 激活保持高精度，语义稳定 | 无法利用低精度张量核算力 | 宣称 GEMM 也走 INT4 |\n| 显存 | 权重体积近 4 倍缩减 | KV 与激活不随之下降 | 忽略长上下文的 KV 占用 |\n\n适用边界：预填充等算力受限阶段收益较小，因为矩阵乘仍需反量化后高精度计算；高并发组批使算术强度上升后，带宽收益也会相对变弱。\n\n> **研究状态：** 不同模型对 4-bit 与不同组大小的敏感度差异明显，GPTQ、AWQ 等论文报告的质量损失是在特定模型与任务上测得的；关于极低位宽的普适质量边界仍有争议，引用数值前请回查实验设置。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**基础公式**：[量化总览](course:quantization) 给出仿射量化、误差界与粒度定义，本课是其权重侧 specialization。\n\n**另一条路径**：[激活量化](course:activation-quantization) 把激活也压到低精度以启用低精度张量核，代价是处理在线离群值。\n\n**收益来源**：[显存带宽](course:memory-bandwidth) 提供带宽受限判断，解释为何权重字节数下降能直接改善解码耗时。\n\n**训练侧延伸**：[QLoRA](course:qlora) 在量化基座上训练低秩适配器，复用本课的压缩权重与字节账本。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：观察组大小、缩放因子数量与误差的定量关系。\n\n步骤：1) 运行脚本，记录三档 group 的 MSE 与缩放因子数；2) 把 bits 从 4 改成 3，记录 MSE 放大幅度并对照误差界；3) 把显著通道幅值从 40 改成 5，观察 AWQ 式缩放的收益是否收窄；4) 按第 3 节字节账本计算各档位的总字节数，画出误差-字节数曲线。\n\n预期观察：细粒度降误差但增加元数据；离群越显著，缩放对误差分布的重分配越明显，需结合量化粒度判断是否有收益；位宽降低时误差近似按 s 放大。\n\n思考题一：为什么反量化必须融合在内核里？提示：考虑把 FP16 权重写回 HBM 的字节数。思考题二：组批变大后仅权重量化的收益为何可能减弱？自检要点是算术强度上升，瓶颈从带宽移向算力。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：W4A16 中的 4 和 16 分别指什么？\n考察点：记号与路径。回答要点：权重 4-bit 存储、激活 16-bit 计算；矩阵乘前在核内把权重反量化到高精度，因此 GEMM 本身仍走高精度路径。\n\n### 问题二：为什么仅权重量化对解码特别有效？\n考察点：瓶颈定位。回答要点：解码是带宽受限，每步读完整权重而激活很小；权重字节数按位宽下降直接减少带宽项，而激活量化收益有限且更困难。\n\n### 问题三：GPTQ 与 AWQ 的出发点有何不同？\n考察点：方法理解。回答要点：GPTQ 用近似二阶信息逐列量化并补偿剩余列误差，最小化层输出误差；AWQ 按激活幅值识别显著通道并用等价缩放把量化难度迁移到权重侧。\n\n### 问题四：为什么实际加速小于权重压缩比？\n考察点：完整账本。回答要点：缩放因子与反量化开销、KV 与激活未压缩、内核效率与累加精度限制，以及高并发时瓶颈可能转向算力。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 GPTQ 论文，重点看逐列量化与基于二阶信息的误差补偿，对应第 3 节第一个公式；再读 AWQ 论文，关注激活感知的显著通道识别与缩放因子搜索，对照第 5 节的缩放实验。\n\n最后用量化综述补齐校准、粒度与误差界的通用背景，特别是第 3 节字节账本与第 7 节表格中各项代价的理论依据。\n\n两篇论文的质量损失与加速数字来自各自的模型、硬件与任务设置，属于有条件的实证结果；涉及具体位宽组合的硬件支持情况，请核对当前官方资料。"
+        }
+      ],
+      "related_courses": [
+        "quantization",
+        "activation-quantization",
+        "memory-bandwidth",
+        "qlora"
+      ],
+      "references": [
+        {
+          "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+          "url": "https://arxiv.org/abs/2210.17323",
+          "kind": "paper",
+          "note": "基于近似二阶信息的训练后量化，重点读逐列量化与误差补偿。"
+        },
+        {
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "url": "https://arxiv.org/abs/2306.00978",
+          "kind": "paper",
+          "note": "激活感知的显著权重保护，重点读缩放因子搜索与硬件友好性。"
+        },
+        {
+          "title": "A Survey of Quantization Methods for Efficient Neural Network Inference",
+          "url": "https://arxiv.org/abs/2103.13630",
+          "kind": "paper",
+          "note": "量化综述，重点读对称/非对称量化、校准与量化粒度章节。"
+        }
+      ]
+    },
+    {
+      "id": "activation-quantization",
+      "title": "Activation Quantization",
+      "title_zh": "激活量化",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 35,
+      "prerequisites": [
+        "quantization"
+      ],
+      "tags": [
+        "激活量化",
+        "W8A8",
+        "SmoothQuant",
+        "FP8",
+        "离群值"
+      ],
+      "summary": "理解权重与激活同时低精度的 W8A8 路径：在线量化的难点、离群值迁移公式与缩放强度搜索，以及低精度张量核带来的算力收益，并用可运行脚本量化迁移前后的误差变化。",
+      "learning_objectives": [
+        "解释激活量化为何比权重量化更难",
+        "写出 SmoothQuant 的等价缩放迁移公式并逐符号解释",
+        "区分 per-token 激活量化与 per-channel 权重量化",
+        "用可运行脚本比较迁移前后激活量化误差"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 两侧都压低精度\n激活量化（Activation Quantization）把推理时的中间激活也量化为低精度整数或浮点格式，使权重与激活都进入低精度矩阵乘，典型记作 W8A8：权重 INT8、激活 INT8，矩阵乘在低精度张量核上执行并用更高精度累加。\n\n与 [仅权重量化](course:weight-only-quantization) 的 W4A16 不同，这里压激活的目的不是省显存（激活体积相对小），而是启用峰值算力更高的低精度矩阵乘单元。一个具体例子：FP16 权重 14 GB 压到 INT8 为 7 GB；若某硬件的 INT8 张量核峰值算力是 FP16 的两倍量级，则预填充这类算力受限阶段也能受益，而不仅仅是解码的带宽收益。\n\n边界：通用仿射量化与误差界见 [量化总览](course:quantization)；本课聚焦在线激活的动态范围问题与工程解法。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 在线量化的三道坎\n第一道坎是动态性。权重可以离线用校准集慢慢量化，激活随每个输入变化，量化参数必须在关键路径上即时计算或依赖离线统计，任何额外统计都会直接加到延迟上。\n\n第二道坎是离群特征。Transformer 中少数通道的激活幅值可能比其余通道大几个数量级，且随层、随输入变化；用全局最大值定标会把绝大多数值压到极少整数格点，误差界 s/2 被放大。第三道坎是硬件与格式：低精度矩阵乘需要权重与激活格式匹配（INT8、FP8 E4M3/E5M2 等），累加通常用更高精度，格式转换与缩放都会消耗带宽与算力。\n\n失败模式包括：直接沿用权重的逐张量缩放而忽略激活的 per-token 差异；把离群通道简单裁剪导致系统性偏差；以及在校准集上表现良好、换一批输入后误差骤增。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 等价缩放迁移\n设某线性层输入激活为 X（形状 [n, d_in]），权重为 W（形状 [d_in, d_out]），其乘积 Y = X·W。引入逐通道缩放向量 s（长度 d_in），做等价变换：\n\n```math\n\\begin{aligned} &X' = X \\cdot  diag(s)^{(-1)},   W' = diag(s) \\cdot  W &Y = X\\cdot W = X'\\cdot W' &s_c = (\\operatorname{max} |X_c|)^\\alpha  / (\\operatorname{max} |W_c,:|)^{(1-\\alpha )} \\end{aligned}\n```\n\n符号解释：diag(s) 是以通道缩放因子为对角元的矩阵；X' 的第 c 列被除以 s_c，W' 的第 c 行被乘以 s_c，两者相乘恰好还原 Y；α 是迁移强度（0 到 1 之间，在校准集上搜索）。第三式给出常见的平衡形式：α 大时更削弱激活离群值，α 小时更保护权重侧的动态范围。直觉是：量化难度可以在乘法两侧之间搬运，而数学结果不变；把激活侧的尖峰削平，让两侧都落在好量化的范围里。\n\n数值例子：某通道激活最大值 60、该行权重最大值 1，取 α=0.5 得 s_c = √60/√1 ≈ 7.75；迁移后激活最大值降为约 7.75，权重侧升为约 7.75。若 INT8 对称量化的 q_max=127，激活的缩放因子从 60/127 ≈ 0.472 降为 7.75/127 ≈ 0.061，误差界 s/2 缩小约 7.7 倍。\n\n量化粒度上，激活常按 per-token（每行一个缩放因子，能跟踪不同 Token 的幅值）或 per-tensor 静态缩放；权重常按 per-channel（每输出通道一个缩放因子），与低精度矩阵乘内核的累加结构匹配。累加环节通常用 INT32 或 FP32，避免低精度乘积求和时溢出：\n\n```math\nY_ij = \\sum _c (s_X,i \\cdot  q_X,ic) \\times  (s_W,c \\cdot  q_W,cj) = s_X,i \\cdot  s_W,c \\cdot  \\sum _c q_X,ic q_W,cj\n```\n\n其中 q_X、q_W 是整数张量，s_X,i 是第 i 个 Token 的激活缩放，s_W,c 是第 c 个输出通道的权重缩放；整数乘累加在张量核中完成，缩放因子在累加后按通道施加。这解释了为何 per-token 与 per-channel 的组合既精确又硬件友好。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 在线量化流水线\n```diagram\n校准集 ──▶ 统计各通道 max|X| 与 max|W| ──▶ 搜索 α 与 s_c\n                                              │\n                     ┌────────────────────────┴──────────┐\n                     ▼                                   ▼\n          离线: W' = diag(s)·W → INT8            在线: 每层激活 X\n                     │                                   │\n                     │                     X' = X·diag(s)^(-1)\n                     │                                   ▼\n                     │                     per-token 动态定标 → INT8\n                     └──────────────┬────────────────────┘\n                                    ▼\n                低精度张量核 GEMM (INT8/FP8) + 高精度累加\n                                    ▼\n                      反缩放 → 高精度输出 → 下一层\n```\n\n组件职责：离线阶段把等价缩放吸收进权重，不增加推理时开销；在线阶段只需按行计算激活缩放并量化；张量核执行整数/低精度乘累加；反缩放把结果还原到高精度供后续算子使用。\n\n时序上的关键约束：归一化和残差累加等数值敏感算子通常保留高精度，因此量化层与高精度层之间会有转换点；这些转换点的开销必须计入整体收益核算。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的迁移实验\n下面用纯标准库模拟 SmoothQuant 式迁移，并测量激活量化误差的变化。\n\n```python\nimport random, math\n\ndef sym_int8(vals):\n    qmax, m = 127, max(abs(v) for v in vals) or 1.0\n    s = m / qmax\n    q = [max(-qmax, min(qmax, round(v / s))) for v in vals]\n    return [qi * s for qi in q], s\n\ndef mse(a, b):\n    return sum((x - y) ** 2 for x, y in zip(a, b)) / len(a)\n\ndef smooth(X, W, alpha=0.5):\n    d = len(X[0])\n    amax = [max(abs(X[i][c]) for i in range(len(X))) for c in range(d)]\n    wmax = [max(abs(W[c][j]) for j in range(len(W[0]))) for c in range(d)]\n    s = [(max(1e-9, amax[c]) ** alpha) / (max(1e-9, wmax[c]) ** (1 - alpha))\n         for c in range(d)]\n    Xp = [[X[i][c] / s[c] for c in range(d)] for i in range(len(X))]\n    Wp = [[W[c][j] * s[c] for j in range(len(W[0]))] for c in range(d)]\n    return Xp, Wp, s\n\nif __name__ == '__main__':\n    random.seed(9)\n    n, d, o = 64, 32, 16\n    X = [[random.gauss(0, 1) for _ in range(d)] for _ in range(n)]\n    for i in range(n):\n        X[i][3] *= 60.0                 # 注入离群通道\n    W = [[random.gauss(0, 1) for _ in range(o)] for _ in range(d)]\n    rec0, _ = sym_int8([v for row in X for v in row])\n    print('before mse=%.5f' % mse([v for row in X for v in row], rec0))\n    for a in (0.25, 0.5, 0.75):\n        Xp, Wp, s = smooth(X, W, a)\n        flat = [v for row in Xp for v in row]\n        rec, _ = sym_int8(flat)\n        print('alpha=%.2f after mse=%.5f scale_c3=%.3f' % (a, mse(flat, rec), s[3]))\n```\n\n预期结果：before 的 MSE 明显最大；alpha 从 0.25 增到 0.75 时，离群通道的缩放因子 s[3] 增大、激活侧动态范围被削平，after 的 MSE 逐次下降。实验把第 3 节的等价迁移公式变成可测量的误差改善，也说明 α 需要搜索而非固定。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**算力受限的预填充**：长提示的大 GEMM 适合 W8A8/FP8 张量核，收益来自峰值算力而非带宽；配置上优先保证内核支持 per-token 激活缩放与高精度累加。\n\n**支持 FP8 的新硬件**：E4M3 精度较高适合前向，E5M2 动态范围更大；格式选择与缩放策略需按 [GPU 架构](course:gpu-architecture)  generations 的支持矩阵决定，具体型号请核对最新官方资料。\n\n**分布式推理**：[张量并行](course:tensor-parallelism) 切分后各卡上的矩阵乘变小，低精度内核的相对收益与通信占比会变化；部署时要把量化转换点放在集合通信之前或之后统一规划。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 算力 | 启用低精度张量核，峰值更高 | 需硬件与内核支持对应格式 | 假设任意 GPU 都有同等收益 |\n| 带宽 | 权重与激活字节数都下降 | 在线定标进入关键路径 | 忽略缩放统计开销 |\n| 精度 | 等价缩放迁移可控离群值 | 需校准集与 α 搜索 | 用与线上分布不符的校准数据 |\n| 兼容 | 可与权重量化组合 | 转换点与非量化算子开销 | 把整体加速等同于 GEMM 加速 |\n\n适用边界：短提示、小批次或本身带宽受限的解码阶段，低精度张量核的算力优势难以发挥；极低位宽激活对输入分布敏感，换域后需重新校准。\n\n> **研究状态：** FP8 等低精度格式的数值行为与硬件代际强相关，不同论文报告的质量损失与加速比依赖各自格式、缩放策略与模型；属于仍在演进的工程方向，引用具体数值前请回查实验条件。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**基础**：[量化总览](course:quantization) 给出仿射映射、误差界与校准流程，本课是其激活侧的具体化。\n\n**对照路径**：[仅权重量化](course:weight-only-quantization) 保持高精度激活、只赚带宽收益；本课追求低精度张量核算力，二者可组合但取舍不同。\n\n**硬件依据**：[GPU 架构](course:gpu-architecture) 解释低精度张量核、累加精度与格式支持，决定 W8A8 是否有实际收益。\n\n**组合部署**：[张量并行](course:tensor-parallelism) 改变每卡矩阵乘规模与通信占比，影响量化转换点的放置。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：验证等价缩放迁移对激活量化误差的改善与 α 的作用。\n\n步骤：1) 运行脚本，记录 before 与三档 alpha 的 MSE 及 s[3]；2) 把离群倍率从 60 降到 6，观察 α 的收益是否收窄；3) 把激活量化改成 per-token（每行单独调用 sym_int8），比较与全局量化的误差；4) 用第 3 节公式手算 s[3]，与脚本输出核对。\n\n预期观察：离群越显著，迁移收益越大；per-token 定标通常进一步降低误差；α 过小削峰不足、过大则权重侧动态范围上升。\n\n思考题一：为什么 Y = X'·W' 成立就说明迁移不损失数学等价性？提示：把 diag(s)^(-1)·diag(s) 约掉。思考题二：为何累加要用 INT32/FP32？自检要点是若干 INT8 乘积求和可能超过 8-bit 范围。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：激活量化为什么比权重量化更难？\n考察点：在线约束。回答要点：激活随输入变化，需在线定标；存在动态离群通道；且格式必须与低精度张量核、累加精度匹配，转换点开销进入关键路径。\n\n### 问题二：写出 SmoothQuant 的等价迁移并解释 α。\n考察点：公式理解。回答要点：X' = X·diag(s)^(-1)、W' = diag(s)·W，乘积不变；s_c 由激活与权重最大值的幂次比给出，α 控制把量化难度从激活侧搬到权重侧的程度。\n\n### 问题三：per-token 与 per-channel 分别指什么？\n考察点：粒度。回答要点：per-token 对每个 Token 的激活行单独定标，能跟踪幅值变化；per-channel 对每个输出通道的权重单独定标，与张量核累加结构匹配；二者组合在精度与硬件友好性上折中。\n\n### 问题四：W8A8 一定比 W4A16 快吗？\n考察点：瓶颈判断。回答要点：不一定；W8A8 赢在算力受限阶段与低精度张量核，W4A16 赢在带宽受限的解码；取决于序列长度、batch、硬件支持与反量化/转换开销。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 SmoothQuant 论文，重点看离群通道的观测、等价缩放迁移与 α 搜索，对应第 3 节公式与第 5 节实验；再读 LLM.int8()，看用混合精度分解处理离群特征的另一条思路，理解为何简单裁剪会系统性偏差。\n\n接着读《FP8 Formats for Deep Learning》，重点看 E4M3/E5M2 的数值范围与缩放策略；最后用量化综述补齐校准与误差界的通用背景。\n\nFP8 格式支持与硬件代际强相关，属于易变信息；论文中的加速比与质量损失依赖各自实验设置，请以最新官方资料和原文实验条件为准。"
+        }
+      ],
+      "related_courses": [
+        "quantization",
+        "weight-only-quantization",
+        "gpu-architecture",
+        "tensor-parallelism"
+      ],
+      "references": [
+        {
+          "title": "SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models",
+          "url": "https://arxiv.org/abs/2211.10438",
+          "kind": "paper",
+          "note": "把激活离群难度迁移到权重，重点读迁移强度 α 与 W8A8 实验。"
+        },
+        {
+          "title": "LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale",
+          "url": "https://arxiv.org/abs/2208.07339",
+          "kind": "paper",
+          "note": "混合精度分解处理离群特征，重点读离群值阈值与两路矩阵乘。"
+        },
+        {
+          "title": "FP8 Formats for Deep Learning",
+          "url": "https://arxiv.org/abs/2209.05433",
+          "kind": "paper",
+          "note": "FP8 格式与数值范围研究，重点读 E4M3/E5M2 取舍与缩放策略。"
+        },
+        {
+          "title": "A Survey of Quantization Methods for Efficient Neural Network Inference",
+          "url": "https://arxiv.org/abs/2103.13630",
+          "kind": "paper",
+          "note": "量化综述，重点读对称/非对称量化、校准与量化粒度章节。"
+        }
+      ]
+    },
+    {
+      "id": "tensor-parallelism",
+      "title": "Tensor Parallelism",
+      "title_zh": "张量并行",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 40,
+      "prerequisites": [
+        "transformer-architecture",
+        "distributed-systems"
+      ],
+      "tags": [
+        "张量并行",
+        "Megatron",
+        "all-reduce",
+        "层内切分"
+      ],
+      "summary": "理解张量并行如何在层内切分权重与激活：推导 MLP 与多头注意力的列切/行切组合、all-reduce 的位置与通信量，并用可运行脚本验证切分后的数学等价性与并行度收益边界。",
+      "learning_objectives": [
+        "写出列切分与行切分的张量形状及组合方式",
+        "推导每层的 all-reduce 通信量与计算量之比",
+        "解释为何张量并行通常限于单节点内",
+        "用可运行脚本验证切分计算与单机结果等价"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 层内切分\n张量并行（Tensor Parallelism, TP）把**单个算子**的权重矩阵按列或按行切成 t 份，分到 t 张卡上并行计算，必要时用一次集合通信把部分结果合并。它切的是张量维度，而不是层或数据批次，因此每个请求的每一步都由全部 t 张卡共同参与。\n\n一个具体数字：某层 MLP 中间维度 4 × d_model = 16384，t=4 时每卡只保存 4096 列的权重分片；若整层权重原本是 d_model × 4d_model + 4d_model × d_model = 2 × 4096 × 16384 ≈ 1.34 亿参数，FP16 约 268 MB，切分后每卡约 67 MB。注意力头也可按 h/t 分给各卡。\n\n边界：本课讨论层内切分与通信；按层切分见 [流水线并行](course:pipeline-parallelism)，多策略组合的服务形态见 [分布式推理](course:distributed-inference)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要层内并行\n最直接的动因是容量：模型权重与 KV 状态放不进单卡显存时，必须跨卡分摊。另一动因是延迟：对于单个请求，数据并行无法加速一次前向，只有把算子切开才能让多卡算力同时服务同一步解码。\n\n但切开会引入通信。列切分后每卡产出部分结果，需要 all-reduce 或 all-gather 合并；这些集合通信走 NVLink/PCIe 或跨节点网络，带宽远低于卡内 HBM。当 t 增大到跨节点时，通信时间会超过切分带来的算力收益，甚至出现负加速。\n\n失败模式包括：切分维度选错导致每层需要两次通信；把 TP 组跨NUMA 或跨节点布置却没有相应拓扑感知；以及忽略 KV 缓存按头切分后各卡显存不均，造成某卡先耗尽。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 列切、行切与通信量推导\n以两层 MLP 为例，Y = GeLU(X·A)·B，其中 X 形状 [b, s, d]，A 形状 [d, 4d]，B 形状 [4d, d]。把 A 按列切成 t 份 A = [A₁,…,A_t]（每份 [d, 4d/t]），把 B 按行切成 t 份（每份 [4d/t, d]）：\n\n```math\n\\begin{aligned} &X\\cdot A = [X\\cdot A_1, \\ldots , X\\cdot A_t]            (\\text{各卡形状}[b,s,4d/t], \\text{无需通信)} &Y_i = GeLU(X\\cdot A_i) \\cdot  B_i           (\\text{各卡形状}[b,s,d], \\text{部分和)} &Y = all_reduce(Y_i) = \\sum _i Y_i      (\\text{每层一次通信)} \\end{aligned}\n```\n\n符号解释：b 是批大小、s 是序列长度、d 是隐藏维度、t 是并行度；A_i 与 B_i 是分片；Y_i 是第 i 卡上的部分和；all_reduce 把 t 个 [b,s,d] 张量逐元素相加并广播结果。直觉：第一个矩阵按列切、第二个按行切，二者之间恰好能接上非线性激活，使整个 MLP 只需一次 all-reduce。\n\n注意力层同理：把 h 个头按 h/t 分给各卡，Q/K/V 投影按列切，输出投影按行切，同样在一次 all-reduce 后合并。通信量用环形 all-reduce 估算：\n\n```math\n\\begin{aligned} &Comm_bytes \\approx  2 \\times  (t - 1) / t \\times  b \\times  s \\times  d \\times  bytes_per_elem &Compute_FLOPs_per_layer \\approx  2 \\times  b \\times  s \\times  d \\times  4d \\times  2 / t   (MLP \\text{两矩阵乘)} &Comm/Compute \\propto  (t - 1) / (s \\times  d \\times  4) \\times  (B_compute / B_network) \\end{aligned}\n```\n\n符号解释：环形 all-reduce 分 reduce-scatter 与 all-gather 两阶段，每卡收发 2(t−1)/t × N 字节，N = b·s·d·bytes_per_elem；计算量按每卡承担 1/t 的矩阵乘给出；第三式把通信与计算的比值写成与并行度、序列长度、隐藏维度及算力/网速比相关的形式。\n\n数值例子：b=1、s=1（解码单步）、d=4096、FP16、t=8 时 N = 8192 字节，Comm_bytes ≈ 2 × 7/8 × 8192 ≈ 14 KiB；但每卡算力也只承担 1/8 的小矩阵乘向量，通信延迟（内核启动与网络往返）反而主导耗时。这解释了为何 TP 在解码阶段收益有限、需要高速互联，以及为何 [NCCL](course:nccl) 的拓扑感知很重要。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 层内并行的数据流\n```diagram\n输入 X [b,s,d] ──▶ 复制到 TP 组各卡 (t 张)\n      ┌──────────────┼──────────────┐\n      ▼              ▼              ▼\n   GPU₀: QKV/MLP 列切分片  GPU₁: ...  GPU_t-1: ...\n      │              │              │\n      └──────────────┼──────────────┘\n                     ▼\n          all-reduce(输出投影后的部分和)\n                     ▼\n         残差 / 归一化 (各卡保留完整副本)\n                     ▼\n                  下一层\n```\n\n组件职责：TP 组由同一节点内高速互联的卡组成；每卡持有 1/t 的 QKV/MLP/输出投影权重与对应的 KV 头分片；all-reduce 由集合通信库执行；残差与归一化等逐元素算子在每卡保留完整张量副本（或采用序列并行进一步切分）。\n\n时序上，每层的通信点位于输出投影之后、残差之前；前向与反向各需一次。推理时只有前向，因此每层一次 all-reduce，跨层串行，通信延迟会逐层累积。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 两段可运行验证\n第一段用纯标准库小矩阵验证列切/行切加 all-reduce 与单机结果等价；第二段估算通信量与计算量之比。\n\n```python\ndef matmul(A, B):\n    return [[sum(A[i][k] * B[k][j] for k in range(len(B)))\n              for j in range(len(B[0]))] for i in range(len(A))]\n\ndef dense(X, A, B):\n    return matmul(matmul(X, A), B)\n\ndef tensor_parallel(X, A, B, t):\n    d, four_d = len(A), len(A[0])\n    w = four_d // t\n    partials = []\n    for i in range(t):\n        Ai = [[A[r][i*w + c] for c in range(w)] for r in range(d)]\n        Bi = [[B[i*w + r][c] for c in range(len(B[0]))] for r in range(w)]\n        partials.append(matmul(matmul(X, Ai), Bi))\n    # all-reduce: 逐元素求和\n    return [[sum(p[i][j] for p in partials) for j in range(len(partials[0][0]))]\n            for i in range(len(partials[0]))]\n\nif __name__ == '__main__':\n    X = [[0.5, -1.0, 2.0]]\n    A = [[0.1 * (i + j) for j in range(8)] for i in range(3)]\n    B = [[0.05 * (i - j) for j in range(3)] for i in range(8)]\n    ref, tp = dense(X, A, B), tensor_parallel(X, A, B, 4)\n    print('dense=', ref, 'tp=', tp)\n    print('max_diff=%.3e' % max(abs(ref[i][j] - tp[i][j])\n                                for i in range(len(ref)) for j in range(len(ref[0]))))\n```\n\n预期结果：dense 与 tp 输出一致，max_diff 在 1e-16 量级。实验验证列切+行切+求和的数学等价性，也说明 all-reduce 的作用只是合并部分和。\n\n```python\ndef cost(t, b=1, s=1, d=4096, elem=2, net_B=300e9, gpu_C=100e12,\n         launch_us=20.0):\n    N = b * s * d * elem\n    comm = 2 * (t - 1) / t * N\n    flops = 2 * b * s * d * (4 * d) * 2 / t\n    # 固定启动/网络往返延迟不可忽略, 显式计入通信项\n    return comm / net_B + launch_us * 1e-6, flops / gpu_C\n\nif __name__ == '__main__':\n    for t in (2, 4, 8):\n        c, f = cost(t)\n        print('t=%d comm_us=%.2f compute_us=%.2f ratio=%.2f'\n              % (t, c * 1e6, f * 1e6, c / f))\n    c, f = cost(8, s=2048)\n    print('prefill s=2048 ratio=%.4f' % (c / f))\n```\n\n预期结果：解码单步（s=1）时通信/计算比随 t 从 2 增到 8 由约 15 升到约 60，固定启动与网络延迟使通信明显主导；把 s 换成 2048 的预填充后比值降到约 0.17，计算重新主导。实验刻画了 TP 收益随序列长度与并行度变化的边界。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**单节点多卡部署**：优先用节点内 NVLink 组做 TP，t 不超过单节点卡数；配合 [GPU 架构](course:gpu-architecture) 的拓扑信息放置 TP 组，避免跨 NUMA。\n\n**低延迟单请求推理**：TP 能让多卡共同参与一次解码，适合并发很低但要求低延迟的场景；需权衡每层 all-reduce 的累积延迟，可与 [流水线并行](course:pipeline-parallelism) 组合成二维并行。\n\n**跨节点扩展**：当 t 需要超过单节点卡数，通常改用「节点内 TP + 节点间流水线或数据并行」的混合策略，通信量估算见 [NCCL](course:nccl) 的集合通信语义与 [分布式推理](course:distributed-inference) 的组合方式。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 容量 | 权重与 KV 按 1/t 分摊 | 残差/归一化保留完整副本 | 假设所有显存都线性下降 |\n| 延迟 | 单请求可调用多卡算力 | 每层一次 all-reduce，延迟累积 | 在低并发解码中盲目增大 t |\n| 拓扑 | 节点内高速互联下高效 | 跨节点带宽骤降 | 把 TP 组跨机柜布置 |\n| 组合 | 可与流水线/数据并行叠加 | 需要统一的并行度规划 | 各维度并行度随意相乘 |\n\n适用边界：当 t 增大到通信主导、或单节点卡数已用尽时，继续加 TP 会负加速；解码单步的矩阵乘向量尤其不友好。\n\n> **研究状态：** 最优并行度组合高度依赖模型规模、互联带宽与请求分布；相关论文给出的配置来自特定集群，属于工程实证，迁移到不同拓扑前应重新压测。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**另一种切法**：[流水线并行](course:pipeline-parallelism) 按层切分，通信只在阶段边界发生，适合跨节点；与 TP 常组合成二维并行。\n\n**系统形态**：[分布式推理](course:distributed-inference) 讨论多种并行策略在服务中的组合、请求路由与容错。\n\n**通信实现**：[NCCL](course:nccl) 提供 all-reduce 等集合通信与拓扑感知，是 TP 每层通信点的执行者。\n\n**硬件依据**：[GPU 架构](course:gpu-architecture) 决定互联带宽、算力与存储层次，直接影响第 3 节的通信/计算比。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：验证切分等价性并观察通信与计算的相对量级。\n\n步骤：1) 运行第一段脚本，把 t 改成 2、8 并确认 max_diff 仍在浮点误差量级；2) 运行第二段脚本，记录 t=2/4/8 的比值；3) 把 net_B 降低一个数量级模拟跨节点网络，观察比值变化；4) 把 s 从 1 增到 2048，记录计算主导何时出现。\n\n预期观察：切分等价性与 t 无关；网速下降使通信主导更严重；序列变长时计算量增长快于通信量。\n\n思考题一：为什么第一个矩阵按列切、第二个按行切只需一次 all-reduce？提示：跟踪每一步的形状与是否需要跨卡合并。思考题二：解码阶段为什么 TP 收益有限？自检要点是 s=1 时 N 很小而通信延迟固定。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：描述 Megatron 式 MLP 的切分方式。\n考察点：形状推导。回答要点：第一个矩阵按列切、各卡独立算 GeLU，第二个矩阵按行切得到部分和，输出投影后一次 all-reduce 合并；每层前向仅一次通信。\n\n### 问题二：写出环形 all-reduce 的通信量并解释因子。\n考察点：集合通信。回答要点：每卡收发 2(t−1)/t × N 字节，N = b·s·d·bytes_per_elem；因子 2 对应 reduce-scatter 与 all-gather 两阶段，(t−1)/t 来自环形分片累加。\n\n### 问题三：为什么 TP 通常限制在单节点内？\n考察点：拓扑与瓶颈。回答要点：每层 all-reduce 位于关键路径且跨层累积，跨节点网络带宽远低于节点内互联，通信会超过算力收益。\n\n### 问题四：TP 与流水线并行如何互补？\n考察点：组合策略。回答要点：TP 切层内、通信频繁但粒度细；流水线切层间、通信少但有气泡；常见做法是节点内 TP、节点间流水线，从而把高频通信限制在高速互联内。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 Megatron-LM 原论文，重点看 MLP 与注意力的切分方式及 all-reduce 位置，它对应第 3 节形状推导与第 4 节架构图。\n\n再读《Efficiently Scaling Transformer Inference》，重点看它如何把张量并行度纳入解析性能模型，用其中的通信与计算项替换第 5 节第二段的简化假设，并核对第 7 节表格中的边界说明。\n\n最后查 NCCL 官方文档，理解 all-reduce 的语义、环形实现与拓扑相关配置，把第 3 节的通信量公式与真实集合通信行为对应起来。\n\n涉及互联带宽与硬件代际的数字请以最新官方资料为准；论文中的最优并行度来自特定集群拓扑，不宜直接照搬。"
+        }
+      ],
+      "related_courses": [
+        "pipeline-parallelism",
+        "distributed-inference",
+        "nccl",
+        "gpu-architecture"
+      ],
+      "references": [
+        {
+          "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+          "url": "https://arxiv.org/abs/1909.08053",
+          "kind": "paper",
+          "note": "层内张量并行原始论文，重点读 MLP 与注意力的切分及 all-reduce 位置。"
+        },
+        {
+          "title": "Efficiently Scaling Transformer Inference",
+          "url": "https://arxiv.org/abs/2211.05102",
+          "kind": "paper",
+          "note": "MLSys 2023 论文，给出推理批处理、张量并行与 KV 缓存的解析性能模型，重点读第 3 节推导。"
+        },
+        {
+          "title": "NVIDIA Collective Communication Library (NCCL) Documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/index.html",
+          "kind": "docs",
+          "note": "NCCL 官方指南，重点读 all-reduce、all-gather 与拓扑相关章节。"
+        }
+      ]
+    },
+    {
+      "id": "pipeline-parallelism",
+      "title": "Pipeline Parallelism",
+      "title_zh": "流水线并行",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 35,
+      "prerequisites": [
+        "tensor-parallelism"
+      ],
+      "tags": [
+        "流水线并行",
+        "微批次",
+        "气泡",
+        "1F1B"
+      ],
+      "summary": "理解按层切分阶段的流水线并行：推导气泡比例与微批次数量的关系，比较同步 GPipe 与 1F1B 调度的显存与时序差异，并用可运行调度器复现 makespan 变化。",
+      "learning_objectives": [
+        "写出气泡比例公式并解释各符号",
+        "区分 GPipe 同步调度与 1F1B 非交错调度",
+        "说明推理阶段流水线并行的特殊性与限制",
+        "用可运行脚本复现不同微批次数下的时间线"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 按层切成阶段\n流水线并行（Pipeline Parallelism）把模型的 L 层切成 p 个连续阶段（stage），每个阶段放到一张卡或一个节点上；一个批次再被拆成 m 个微批次（micro-batch），依次流过各阶段，使不同阶段能同时处理不同微批次。\n\n一个具体数字：L=32、p=4 时每阶段 8 层；若整模权重 FP16 约 14 GB，则每卡权重约 3.5 GB。取 m=8 个微批次时，理想情况下 4 张卡大部分时间都在工作，但首尾仍有空闲段，这就是气泡（bubble）。\n\n边界：本课关注层间切分与调度；层内切分见 [张量并行](course:tensor-parallelism)，两者的组合与服务化形态见 [分布式推理](course:distributed-inference)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么不用单一并行策略\n张量并行把每层通信放在关键路径上，随并行度增大需要跨节点时带宽骤降；数据并行则要求每卡持有完整模型，无法解决「单卡放不下」。流水线并行的吸引力在于通信只发生在阶段边界，且每阶段只传一个激活张量，通信量远低于 TP 的每层 all-reduce，因此适合跨节点扩展。\n\n代价是气泡：流水线启动时要等第一个微批次走完所有阶段才有产出，收尾时后面的阶段陆续空闲；微批次数太少，空闲占比高。第二个代价是显存：同步调度需要保存所有 m 个微批次的激活直到反向完成，m 越大激活占用越高。第三个代价是调度复杂性：异步或 1F1B 调度需要权重版本管理，否则前后向使用的权重不一致。\n\n失败模式包括：阶段划分按层数均分但各层计算量不均，造成某阶段成为瓶颈；微批次太小导致内核效率下降；以及在在线推理中把请求强行按微批次切分，反而拉长单请求延迟。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 气泡比例与调度推导\n设阶段数 p、微批次数 m、单个微批次在单阶段的前向耗时为 t_f、反向耗时为 t_b。GPipe 同步调度先跑完所有微批次前向再统一反向，总时间约为：\n\n```math\n\\begin{aligned} &T_GPipe \\approx  (m + p - 1) \\times  t_f + (m + p - 1) \\times  t_b &Bubble_fraction = (p - 1) / (m + p - 1) \\end{aligned}\n```\n\n符号解释：m 个微批次的前向在 p 个阶段上流动需要 m + p − 1 个「阶段步」（第一个微批次需填满 p 阶段，之后每步出一个结果，最后一个微批次需 p−1 步排空）；气泡项 (p−1) 是首尾未被计算填满的阶段步；t_f、t_b 分别是单阶段前向与反向耗时。直觉：m 越大，固定的 p−1 个空闲步被摊得越薄，气泡比例趋近 0。\n\n数值例子：p=4、m=8 时气泡比例 = 3/11 ≈ 27%；m 增到 32 时降为 3/35 ≈ 8.6%。可见增大 m 有效但边际收益递减，且会推高激活显存。\n\n1F1B（one-forward-one-backward）调度在稳定阶段让每个阶段交替执行一次前向与一次反向，使激活不必长期驻留：\n\n```math\n\\begin{aligned} &Activation_memory_1F1B \\approx  O(p) \\times  (\\text{单微批次激活)} &Activation_memory_GPipe \\approx  O(m) \\times  (\\text{单微批次激活)} &T_1F1B \\approx  (m + p - 1) \\times  (t_f + t_b) - \\text{少量重叠收益} \\end{aligned}\n```\n\n符号解释：1F1B 中每个阶段最多同时持有 p 个量级的未完成微批次激活，而 GPipe 需持有 m 个；总时间仍由 m + p − 1 个阶段步主导。代价是需要为不同微批次保存权重版本（PipeDream 的做法），或采用同步刷新以避开版本问题。\n\n推理场景没有反向，只有前向流水，因此气泡比例公式里的 t_b 项消失，但结构不变：\n\n```math\nT_infer \\approx  (m + p - 1) \\times  t_f,  Bubble = (p - 1)/(m + p - 1)\n```\n\n这意味着在线推理要压低气泡必须攒够微批次，与低延迟目标冲突；所以推理侧流水线并行更常用于大批量离线生成，或与请求级并发结合，而非单请求加速。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 阶段与微批次数据流\n```diagram\n微批次 μ₁..μ_m ──▶ Stage₁(层 1..8) ──▶ 激活传递 ──▶ Stage₂(9..16)\n                                            │\n                                            ▼\n                        Stage₃(17..24) ──▶ Stage₄(25..32)\n                                            │\n                                            ▼\n                                    输出 / 采样\n\n时间线 (p=4, m=4):  S1 μ1 μ2 μ3 μ4 ..........\n                    S2    μ1 μ2 μ3 μ4 .......\n                    S3       μ1 μ2 μ3 μ4 ....\n                    S4          μ1 μ2 μ3 μ4 .\n                    └─ 气泡 ─┘        └气泡┘\n```\n\n组件职责：每个阶段持有自己的权重分片与 KV 状态（推理时对应本阶段层的 KV）；阶段间只传激活张量；调度器决定微批次进入顺序与前反向交替；采样与停止判定在最后一个阶段之后执行。\n\n时序上，第 p 个阶段在第 p 个阶段步才第一次产出；推理场景中每个 Token 的解码步都要走完整条流水，因此 p 增大会直接拉长单步延迟，这与训练中可用大 m 摊薄气泡的情形不同。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的时间线模拟\n下面用纯标准库模拟 p 个阶段、m 个微批次的前向流水与 1F1B 风格调度，输出 makespan 与气泡比例。\n\n```python\ndef pipeline(p, m, tf=1.0, tb=1.0, mode='gpipe'):\n    # 用离散阶段步模拟；每格代表一个阶段处理一个微批次\n    steps = m + p - 1\n    busy = [[None] * steps for _ in range(p)]\n    for u in range(m):\n        for s in range(p):\n            busy[s][u + s] = ('F', u)\n    total_f = m * p * tf\n    if mode == 'gpipe':\n        total_b = m * p * tb\n        makespan = steps * (tf + tb)\n    else:\n        # 1F1B: 反向尽可能早插入，缩短激活驻留但总跨度近似不变\n        total_b = m * p * tb\n        makespan = steps * (tf + tb)\n        for u in range(m):\n            for s in range(p):\n                busy[s][min(steps - 1, u + s + p - 1)] = busy[s][min(steps - 1, u + s + p - 1)] or ('B', u)\n    idle = sum(1 for s in range(p) for t in range(steps) if busy[s][t] is None)\n    return makespan, idle / (p * steps), total_f / (p * steps * (tf + tb))\n\nif __name__ == '__main__':\n    for p in (2, 4, 8):\n        for m in (4, 8, 32):\n            ms, bubble, util = pipeline(p, m, tb=0.0, mode='gpipe')\n            print('p=%d m=%d makespan=%.1f bubble=%.3f util=%.3f'\n                  % (p, m, ms, bubble, util))\n```\n\n预期结果：p=4、m=8 时 makespan = 11 步、bubble 约 0.27、利用率约 0.73；m 增到 32 时 bubble 降到约 0.086；p 增大时同一 m 下气泡明显上升。实验把第 3 节公式变成可观测的时间线，并说明增大 m 的边际收益递减。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**跨节点训练/微调**：采用「节点内 [张量并行](course:tensor-parallelism) + 节点间流水线」的混合并行，把高频 all-reduce 留在高速互联内；微批次数按气泡公式与激活显存共同决定。\n\n**离线批量推理**：请求量大、无严格单请求 SLO 时，把并发请求当作微批次填满流水，p 可较大；监控 [容量规划](course:capacity-planning) 中的阶段吞吐与瓶颈阶段。\n\n**在线低延迟推理**：通常只用较小 p 或干脆放弃流水，因为每个解码步都要跨阶段传递激活；若必须使用，需结合 [分布式系统基础](course:distributed-systems) 中的通信与容错设计，避免阶段故障放大。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 通信 | 只在阶段边界传激活，量小 | 每解码步仍需 p 次传递 | 与 TP 的每层通信混为一谈 |\n| 容量 | 权重按 1/p 分摊 | 各阶段激活与 KV 不均 | 按层数均分忽略计算量差异 |\n| 气泡 | 增大 m 可摊薄 | m 推高激活显存与调度复杂度 | 在线场景盲目增大 m |\n| 一致性 | 同步调度语义简单 | 异步需权重版本管理 | 忽略前后向权重版本差异 |\n\n适用边界：单请求低延迟场景不适合大 p；阶段间负载不均会显著放大气泡。另一个边界是：流水线并行不改变单层内部计算，不能解决单层权重过大的问题，那属于 TP 的职责。\n\n> **研究状态：** 交错调度、阶段划分搜索与推理侧流水的最优配置依赖模型结构与集群拓扑；论文中的气泡改善数字来自特定训练负载，属于工程实证，不宜直接外推到在线推理。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**层内切分**：[张量并行](course:tensor-parallelism) 与流水线并行互补，前者通信频繁但粒度细，后者通信少但有气泡，常组合成二维并行。\n\n**服务形态**：[分布式推理](course:distributed-inference) 讨论并行策略组合、请求路由与阶段故障处理。\n\n**系统基础**：[分布式系统基础](course:distributed-systems) 提供通信、一致性与容错视角，帮助理解权重版本与阶段故障。\n\n**规模估算**：[容量规划](course:capacity-planning) 把阶段吞吐、微批次数与到达率放进统一模型。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：复现气泡公式并观察 p 与 m 的耦合。\n\n步骤：1) 运行脚本，记录 p=2/4/8 与 m=4/8/32 的 bubble 与 util；2) 用公式 (p−1)/(m+p−1) 手算并核对输出；3) 固定 p=4，把 m 从 4 增到 64，画出气泡下降曲线，指出边际收益递减点；4) 把 tb 设回 1.0 比较 gpipe 与 1f1b 的 makespan 差异与激活驻留含义。\n\n预期观察：气泡只由 p 与 m 决定；p 增大必须同步增大 m 才能维持利用率；1F1B 主要改善显存而非总跨度。\n\n思考题一：为什么推理侧流水线比训练侧更难用好？提示：没有反向可重叠，且每 Token 解码步都要走完整条流水。思考题二：阶段按层数均分有什么风险？自检要点是不同层的计算量与 KV 头数可能不同。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：写出气泡比例公式并说明如何降低气泡。\n考察点：调度推导。回答要点：(p−1)/(m+p−1)；增大微批次数 m、减少阶段数 p、或用交错调度让阶段更早进入稳定工作态，代价是激活显存与调度复杂度。\n\n### 问题二：GPipe 与 1F1B 的主要区别是什么？\n考察点：显存与一致性。回答要点：GPipe 先全前向再全反向，需保存 m 个微批次激活；1F1B 交替前后向，激活驻留降至 O(p) 量级，但需要权重版本管理或同步刷新。\n\n### 问题三：为什么流水线并行适合跨节点？\n考察点：通信量。回答要点：只在阶段边界传一个激活张量，通信频次与量都远低于 TP 的每层 all-reduce，对跨节点较低带宽更友好。\n\n### 问题四：在线推理为什么慎用大 p？\n考察点：延迟。回答要点：无反向重叠，每个解码步要跨越 p 个阶段并传递激活；气泡需靠攒微批次摊薄，与低延迟目标冲突。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 GPipe 论文，重点看微批次流水线与气泡分析，对应第 3 节公式；再读 PipeDream，关注 1F1B 调度与权重版本管理，理解第 7 节表格中一致性代价的来源。\n\n最后读《Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM》，重点看张量/流水线/数据三维并行与交错调度，把本课与 [张量并行](course:tensor-parallelism) 串成完整并行策略视图。\n\n这些论文的实验基于训练集群与特定模型结构，气泡改善与吞吐数字不宜直接外推到在线推理；涉及硬件拓扑的信息请以最新官方资料为准。"
+        }
+      ],
+      "related_courses": [
+        "tensor-parallelism",
+        "distributed-inference",
+        "distributed-systems",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism",
+          "url": "https://arxiv.org/abs/1811.06965",
+          "kind": "paper",
+          "note": "微批次流水线并行，重点读 bubble 分析与同步调度。"
+        },
+        {
+          "title": "PipeDream: Fast and Efficient Pipeline Parallel DNN Training",
+          "url": "https://arxiv.org/abs/1806.03377",
+          "kind": "paper",
+          "note": "异步流水线并行与权重版本管理，重点读 1F1B 调度。"
+        },
+        {
+          "title": "Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM",
+          "url": "https://arxiv.org/abs/2104.04473",
+          "kind": "paper",
+          "note": "SC 2021 论文，重点读张量/流水线/数据三维并行与交错调度。"
+        }
+      ]
+    },
+    {
+      "id": "context-parallelism",
+      "title": "Context Parallelism",
+      "title_zh": "上下文并行",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 35,
+      "prerequisites": [
+        "tensor-parallelism",
+        "flash-attention"
+      ],
+      "tags": [
+        "上下文并行",
+        "Ring Attention",
+        "序列切分",
+        "all-to-all"
+      ],
+      "summary": "理解上下文并行如何沿序列维切分 Q/K/V，用环状传递或 all-to-all 把分块注意力与通信重叠，推导通信量并用可运行脚本验证环形计算与全量注意力的数值等价。",
+      "learning_objectives": [
+        "说明上下文并行与张量并行切分维度的区别",
+        "写出环形传递 K/V 块的步骤与 online softmax 合并方式",
+        "推导通信量与计算重叠的条件",
+        "用可运行脚本复现环形分块注意力并验证等价性"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 沿序列维切分\n上下文并行（Context Parallelism）把长度为 s 的序列切成 p 段，每段 s/p 个 Token 分到一张卡，各卡持有本段的 Q、K、V 与对应 KV 状态；由于注意力需要跨全部位置，卡间必须交换 K/V 块。它与 [张量并行](course:tensor-parallelism) 的区别在于切分维度：TP 切隐藏维度或注意力头，CP 切序列位置。\n\n一个具体数字：s=32768、p=8 时每卡只处理 4096 个位置；按每 Token KV 128 KiB（见 [KV 缓存](course:kv-cache) 的字节数公式）估算，每卡 KV 约 512 MiB 而非 4 GiB。激活张量同样按段分摊，使超长上下文在显存上可行。\n\n边界：本课讨论序列维切分与通信；单机内核层面的分块与 IO 感知见 [FlashAttention](course:flash-attention)，上下文长度的语义与限制见 [上下文窗口](course:context-window)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 长上下文的三重压力\n序列变长时，激活与注意力中间张量按 s 甚至 s² 增长，KV 缓存按 s 线性增长；单卡既放不下也读不动。张量并行把权重和头切开，却不减少每卡的序列长度，激活与 KV 的序列维压力仍在；流水线并行按层切分，同样不切序列。\n\n第二个痛点是「注意力需要全局信息」：把序列分段后，第 1 段计算注意力时仍要看到第 2..p 段的键与值，无法像前馈层那样各段独立算完再合并。若简单地把全部 K/V 收集到每张卡，通信量是 O(s·d·p)，显存又回到单机问题。\n\n失败模式包括：通信与计算串行执行，导致卡在等待网络时空转；环形传递的块大小太小，网络往返次数过多；以及因果掩码下各卡负载不均——后面的段需要看更多历史，前面的段计算量更小。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 环传递与分块 softmax 结合\nRing Attention 的做法是把 p 张卡组织成环，每张卡持有自己的 Q 块与 K/V 块，按轮次把 K/V 块传给下一张卡；第 r 轮时，卡 i 用本地 Q 块与收到的 K/V 块计算分块注意力，并用 online softmax 把结果合并到累积统计量 (m, ℓ, O)。\n\n```math\n\\begin{aligned} &Q_i \\text{形状}[s/p, d],  K_j/V_j \\text{形状}[s/p, d] &S_ij = Q_i \\cdot  K_j^T / \\\\operatorname{sqrt}{d}        (\\text{第}r \\text{轮, 形状}[s/p, s/p]) &m_new = \\operatorname{max}(m_old, rowmax(S_ij)) &\\ell _new = \\operatorname{exp}(m_old-m_new)\\cdot \\ell _old + \\operatorname{exp}(rowmax(S_ij)-m_new)\\cdot \\sum  \\operatorname{exp}(S_ij-rowmax) \\end{aligned}\n```\n\n符号解释：s 是总序列长度、p 是并行度、d 是每头维度；Q_i 是本地查询块，K_j/V_j 是第 r 轮从环上收到的键/值块；S_ij 是块内分数；m 与 ℓ 是逐行最大值与指数和。经过 p 轮后，每张卡都见过全部 K/V 块，用 O/ℓ 得到本地 Q 块的完整注意力输出。这与 [FlashAttention](course:flash-attention) 的 online softmax 是同一套递推，只是块来自网络而非 HBM。\n\n通信量（每轮每卡发送一个 K/V 块，共 p−1 轮）：\n\n```math\n\\begin{aligned} &Comm_bytes_per_card \\approx  2 \\times  (p - 1) \\times  (s/p) \\times  h \\times  d \\times  bytes_per_elem \\times  b &Compute_per_round \\approx  2 \\times  (s/p)² \\times  h \\times  d \\times  b &Overlap \\text{条件:}T_comm \\le  T_compute\\text{，即网络带宽}\\ge  \\text{通信量}/\\text{计算耗时} \\end{aligned}\n```\n\n符号解释：因子 2 是 K 与 V 两份，h 是头数，b 是批大小；Compute_per_round 是块内注意力的量级；第三式给出通信能被计算隐藏的条件。数值例子：s=32768、p=8、h=32、d=128、b=1、FP16 时，每卡每轮通信约 2 × 4096 × 32 × 128 × 2 ≈ 64 MiB，7 轮共约 448 MiB；块内注意力计算量约 2 × 4096² × 32 × 128 ≈ 1.37e11 FLOPs，在数十 TFLOP/s 有效算力下耗时数毫秒量级，通信与计算能否重叠取决于互联带宽。具体数值依赖硬件与内核实现。\n\n另一条路线是 DeepSpeed Ulysses：在注意力前用一次 all-to-all 把「按序列切」转成「按头切」，各卡独立完成完整序列上部分头的注意力，再用一次 all-to-all 转回。通信量与头数、序列长度相关，在大规模 all-to-all 高效互联上有优势；与 TP 组合时需要统一规划并行度，避免两个维度重复切同一份张量。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 环形数据流\n```diagram\n序列 s 切成 p 段 ──▶ GPU₀ Q₀,K₀,V₀ │ GPU₁ Q₁,K₁,V₁ │ ... │ GPU_p-1\n                        │                                    ▲\n                        └──── K/V 块沿环传递 ────────────────┘\n\n第 r 轮:  收到 K_j,V_j ──▶ 本地 S_ij = Q_i·K_j^T/√d\n                          │\n                          ▼\n             online softmax 合并 (m, ℓ, O)\n                          │\n                          ▼\n             同时把上一个 K/V 块发给下一张卡(重叠)\n                          │\n              p 轮后 ──▶ O/ℓ = 本地完整注意力输出\n```\n\n组件职责：每张卡维护本地 Q 块、当前收到的 K/V 块与累积统计量；集合通信库（见 [NCCL](course:nccl)）负责 send/recv 或 all-to-all；调度器保证各卡轮次同步，避免死锁。\n\n时序上，第 r 轮的计算与「发送第 r−1 个块、接收第 r+1 个块」重叠，这是把通信隐藏在注意力计算里的关键；因果掩码下还可跳过「未来块」的计算，使各卡轮次数不同，需要负载平衡。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的环形注意力验证\n下面用纯标准库模拟 p 个设备、p 轮环传递，并与全量注意力对比。\n\n```python\nimport math, random\n\ndef full_attn(Q, K, V):\n    n, d = len(Q), len(Q[0])\n    out = []\n    for i in range(n):\n        s = [sum(Q[i][k] * K[j][k] for k in range(d)) / math.sqrt(d) for j in range(n)]\n        m = max(s)\n        e = [math.exp(x - m) for x in s]\n        z = sum(e)\n        out.append([sum(e[j] * V[j][k] for j in range(n)) / z for k in range(d)])\n    return out\n\ndef ring_attn(Q, K, V, p):\n    n, d = len(Q), len(Q[0])\n    B = n // p\n    Qb = [Q[i*B:(i+1)*B] for i in range(p)]\n    Kb = [K[i*B:(i+1)*B] for i in range(p)]\n    Vb = [V[i*B:(i+1)*B] for i in range(p)]\n    results = [None] * p\n    for device in range(p):\n        m = [-1e30] * B\n        l = [0.0] * B\n        O = [[0.0]*d for _ in range(B)]\n        for r in range(p):\n            j = (device + r) % p          # 模拟环上收到的块\n            for ii in range(B):\n                s = [sum(Qb[device][ii][k] * Kb[j][jj][k] for k in range(d)) / math.sqrt(d)\n                     for jj in range(B)]\n                mc = max(s)\n                e = [math.exp(x - mc) for x in s]\n                lc = sum(e)\n                oc = [sum(e[jj] * Vb[j][jj][k] for jj in range(B)) for k in range(d)]\n                mn = max(m[ii], mc)\n                a, b = math.exp(m[ii]-mn), math.exp(mc-mn)\n                ln = a*l[ii] + b*lc\n                O[ii] = [(a*l[ii]*O[ii][k] + b*oc[k])/ln for k in range(d)]\n                m[ii], l[ii] = mn, ln\n        results[device] = O\n    return [row for blk in results for row in blk]\n\nif __name__ == '__main__':\n    random.seed(13)\n    n, d, p = 16, 8, 4\n    Q = [[random.gauss(0,1) for _ in range(d)] for _ in range(n)]\n    K = [[random.gauss(0,1) for _ in range(d)] for _ in range(n)]\n    V = [[random.gauss(0,1) for _ in range(d)] for _ in range(n)]\n    a, b = full_attn(Q, K, V), ring_attn(Q, K, V, p)\n    print('max_diff=%.3e' % max(abs(a[i][k]-b[i][k]) for i in range(n) for k in range(d)))\n```\n\n预期结果：max_diff 在 1e-16 量级，说明环状传递 K/V 块并逐轮合并统计量，与一次性全量注意力数值等价。实验把第 3 节的递推与第 4 节的环形时序变成可验证的结论。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地配置\n**超长上下文训练/预填充**：结合 [FlashAttention](course:flash-attention) 的分块内核，把块大小设为能填满计算、同时让通信被隐藏的尺度；优先选择带宽高的节点内互联。\n\n**长上下文推理的 KV 切分**：把 KV 状态按序列段分布到多卡，注意力时按需读取远端块；与 [张量并行](course:tensor-parallelism) 组合时要注意两个维度对头数与序列长度的切分不要冲突。\n\n**all-to-all 友好的集群**：若互联对 all-to-all 高效，可考虑 Ulysses 式转置；通信语义与性能特征参考 [NCCL](course:nccl) 的集合通信说明，并按 [上下文窗口](course:context-window) 的实际长度需求选择并行度。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| 显存 | 激活与 KV 按序列段分摊 | 需环状/all-to-all 通信 | 与 TP 切分维度重复规划 |\n| 等价性 | 与全量注意力数值等价 | 依赖 online softmax 正确实现 | 误当作近似注意力 |\n| 重叠 | 通信可被块内计算隐藏 | 块小或网慢时退化为串行等待 | 假设通信总是免费 |\n| 负载 | 因果掩码可跳过未来块 | 各卡轮次不均，需平衡 | 忽略尾段计算量差异 |\n\n适用边界：序列不够长时，通信轮次与同步开销会盖过显存收益；跨节点低带宽下环传递难以隐藏。另一个边界是 CP 只解决序列维，注意力头与隐藏维度仍可能需 TP 配合。\n\n> **研究状态：** 环形传递、Ulysses 式 all-to-all 及与张量并行的组合仍在演进，不同论文给出的可扩展序列长度与加速比依赖各自集群拓扑和内核实现；属于有条件的研究与工程结论，引用数字前请回查实验设置。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**切分维度**：[张量并行](course:tensor-parallelism) 切隐藏维度或头，本课切序列位置，两者可组合但需统一并行度规划。\n\n**内核基础**：[FlashAttention](course:flash-attention) 提供分块与 online softmax 的单机实现，本课把块来源扩展到网络设备。\n\n**需求来源**：[上下文窗口](course:context-window) 解释长度上限与位置外推问题，说明为何需要沿序列切分。\n\n**通信实现**：[NCCL 集合通信](course:nccl) 提供 send/recv 与 all-to-all 语义，是环形传递与 Ulysses 的底层依赖。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：验证环形注意力等价性并量化通信与计算的重叠条件。\n\n步骤：1) 运行脚本，把 p 改成 2、8（n 相应取可整除值），确认 max_diff 仍为浮点误差量级；2) 把块大小 B 缩小，记录轮次增加对同步次数的影响；3) 用第 3 节公式估算 p=8、s=32768 的每卡通信字节数；4) 把有效算力减半，观察 Overlap 条件如何变化。\n\n预期观察：等价性与 p 无关；p 越大通信轮次越多、每轮块越小；计算变慢时通信更容易被隐藏，但总耗时上升。\n\n思考题一：为什么 online softmax 是环形方案成立的前提？提示：每轮只能看到一部分 K/V，需要可结合地累积统计量。思考题二：因果掩码下各卡轮次为何不均？自检要点是后段需要看更多历史块，前段可跳过未来块。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：上下文并行与张量并行的切分维度有何不同？\n考察点：并行维度。回答要点：CP 切序列位置，各卡持有本段 Q/K/V 与 KV 状态；TP 切隐藏维度或注意力头。CP 解决序列维显存，TP 解决单层权重过大。\n\n### 问题二：Ring Attention 如何保证结果精确？\n考察点：数值算法。回答要点：各卡按轮次收到所有 K/V 块，用 online softmax 维护最大值与指数和逐轮合并，p 轮后覆盖全部位置，输出与全量注意力等价。\n\n### 问题三：通信量随哪些量增长？\n考察点：公式理解。回答要点：与 (p−1)×(s/p)×h×d×b×bytes_per_elem 成正比，即近似与 s、h、d 和批大小线性相关；p 增大时每轮块变小但轮次变多。\n\n### 问题四：Ulysses 与 Ring Attention 思路上有何区别？\n考察点：方案对比。回答要点：Ulysses 用 all-to-all 把序列切转成按头切，各卡算完整序列上部分头；Ring Attention 保持序列切，通过环状传递 K/V 块与计算重叠。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 Ring Attention 论文，重点看块级计算与通信重叠推导，对应第 3 节的递推与第 4 节的环形时序；再读 FlashAttention-2，理解分块内核与工作分区如何为本方案提供单机基础。\n\n接着读 DeepSpeed Ulysses，关注 all-to-all 转置与张量并行组合时的通信量对比；最后读《Sequence Parallelism》，补齐序列维切分在显存与通信上的一般性分析。\n\n这几篇报告的可扩展序列长度与加速比来自不同集群拓扑与内核实现，属于有条件的工程实证；涉及硬件规格与最优并行度的信息请以最新官方资料和原文实验条件为准。"
+        }
+      ],
+      "related_courses": [
+        "tensor-parallelism",
+        "flash-attention",
+        "context-window",
+        "nccl"
+      ],
+      "references": [
+        {
+          "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+          "url": "https://arxiv.org/abs/2310.01889",
+          "kind": "paper",
+          "note": "分块注意力与环状通信重叠，重点读块级计算与通信重叠推导。"
+        },
+        {
+          "title": "DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models",
+          "url": "https://arxiv.org/abs/2309.14509",
+          "kind": "paper",
+          "note": "序列维 all-to-all 分区，重点读与张量并行组合时的通信量对比。"
+        },
+        {
+          "title": "Sequence Parallelism: Long Sequence Training from System Perspective",
+          "url": "https://arxiv.org/abs/2105.13120",
+          "kind": "paper",
+          "note": "序列并行与环形通信，重点读显存占用与通信量分析。"
+        },
+        {
+          "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+          "url": "https://arxiv.org/abs/2307.08691",
+          "kind": "paper",
+          "note": "优化并行划分与非 matmul 运算，重点读工作分区与 warp 级调度。"
+        }
+      ]
+    },
+    {
+      "id": "disaggregated-prefill-decode",
+      "title": "Disaggregated Prefill & Decode",
+      "title_zh": "预填充解码分离",
+      "module_id": "inference-optimization",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 35,
+      "prerequisites": [
+        "prefill-and-decode",
+        "kv-cache"
+      ],
+      "tags": [
+        "阶段分离",
+        "goodput",
+        "KV 传输",
+        "配比规划"
+      ],
+      "summary": "理解预填充与解码分离部署：用 goodput 而非裸吞吐衡量 SLO 达成率，推导 KV 传输开销与两池配比，并用可运行脚本观察分离与混跑在不同负载下的取舍。",
+      "learning_objectives": [
+        "解释阶段分离的资源与 SLO 动因",
+        "写出 goodput 定义与 KV 传输量的估算式",
+        "说明两阶段可采用不同并行策略的原因",
+        "用可运行脚本对比分离与混跑的 SLO 达成率"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 把两阶段放进不同资源池\n预填充解码分离（Disaggregated Prefill & Decode）把一次请求的两个阶段交给不同的 GPU 池：预填充池处理长提示并产出初始 KV 状态，解码池接收该状态后负责逐步生成。两池可以有不同的卡数、并行策略与调度策略，中间通过高速网络搬运一次 KV 状态。\n\n一个具体数字：按 [KV 缓存](course:kv-cache) 的字节数公式，L=32、h_kv=8、head_dim=128、FP16 时每 Token 128 KiB；4096 Token 的提示会产出约 512 MiB 的初始 KV。若网络有效带宽 100 GB/s 量级，单次搬运约 5 ms 量级（未计协议与调度开销），这个数字决定分离是否划算。\n\n边界：两阶段的算子差异与算术强度见 [预填充与解码](course:prefill-and-decode)；本课关注部署架构与 SLO 口径。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 混跑的结构性冲突\n同一 GPU 池里，预填充是算力受限的大矩阵乘，解码是带宽受限的矩阵乘向量；二者对并行策略、批次大小与显存配比的要求相反。混跑时，长预填充会拉长同批解码步，造成 TPOT 尖刺；为压低 TTFT 而加大预填充并行度，又会挤占解码的 KV 容量与带宽。\n\n第二个痛点是资源不可独立伸缩。负载从「短输入长输出」变成「长输入短输出」时，混跑池只能整体扩容，而实际上只需要扩某一个阶段。第三个痛点是评估口径：裸吞吐（Token/s）无法反映 TTFT 与 TPOT 是否达标，可能吞吐很高但大量请求违反 SLO。\n\n失败模式包括：忽略 KV 传输开销，使分离后的 TTFT 反而升高；两池配比失衡，出现一侧排队另一侧空闲；以及把状态搬运放在关键路径上串行执行，无法与调度重叠。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### goodput、传输量配比与配比模型\nDistServe 提出用 goodput（满足 SLO 的请求完成率或每秒满足 SLO 的请求数）替代裸吞吐：\n\n```math\n\\begin{aligned} &Goodput = \\text{单位时间内满足 (}TTFT \\le  SLO_ttft \\text{且}TPOT \\le  SLO_tpot) \\text{的请求数} &T_ttft \\approx  T_queue_p + T_prefill + T_transfer + T_queue_d + T_first &KV_transfer_bytes = 2 \\times  L \\times  h_kv \\times  head_dim \\times  n \\times  bytes_per_elem \\end{aligned}\n```\n\n符号解释：SLO_ttft 与 SLO_tpot 是首 Token 与每 Token 延迟目标；T_queue_p、T_queue_d 是两池排队时间；T_prefill 是预填充耗时；T_transfer 是 KV 搬运耗时；T_first 是解码池首个 Token 的开销；第三式沿用每 Token KV 字节数乘提示长度 n。直觉：分离把 TTFT 拆成两段排队与一次传输，只有当中两阶段各自更高效地完成、且传输足够便宜时，goodput 才会上升。\n\n两池可独立选择并行策略：预填充池偏算力，可用较大张量并行度或数据并行；解码池偏带宽与容量，可用较小并行度换取更多 KV 槽位。设两池到达率相同、单请求预填充耗时 T_p、解码总耗时 T_d = m × T_step，则稳态配比近似为：\n\n```math\n\\begin{aligned} &N_p / N_d \\approx  T_p / T_d = T_p / (m \\times  T_step) &T_transfer \\approx  KV_transfer_bytes / B_net + T_launch &\\text{分离划算条件: (节省的阶段干扰}+ \\text{独立伸缩收益)}> T_transfer + \\text{额外排队} \\end{aligned}\n```\n\n符号解释：N_p、N_d 是两池实例数，m 是平均输出长度，T_step 是单步解码耗时，B_net 是网络有效带宽，T_launch 是协议与调度固定开销。数值例子：T_p = 200 ms、m = 128、T_step = 25 ms，则 T_d = 3200 ms，配比约 1:16，即解码池需要明显更多实例；若输出很短（m=16），配比变为约 1:2，说明最优配比随负载漂移。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 分离架构的数据流\n```diagram\n请求 ──▶ 全局调度器(按两池负载与 SLO 路由)\n                    │\n                    ▼\n        预填充池 P (算力优先, 独立并行策略)\n                    │ 产出初始 KV 块\n                    ▼\n        KV 传输层(高速网络 / KV 池, 与调度重叠)\n                    │\n                    ▼\n        解码池 D (带宽与容量优先, 更多实例)\n                    │\n                    ▼\n          逐步生成 ──▶ 流式返回 / 停止判定\n```\n\n组件职责：全局调度器依据两池队列长度、SLO 余量与传输成本决定准入与路由；预填充池只负责一次性计算；KV 传输层负责状态的分块搬运、一致性校验与失败重试；解码池接管后维护 KV 追加与采样状态。\n\n状态变化：预填充结束时 KV 长度为 n，传输后解码池从该状态继续，每步追加 1 个位置；一旦交接完成，预填充实例即可释放全部相关显存，这是两池能独立伸缩的基础。以 KV 为中心的架构（如 Mooncake）还把 KV 池独立成一层，支持跨池复用与过载拒绝。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行的 goodput 对比\n下面用纯标准库模拟混跑与分离两类部署，统计 SLO 达成率。\n\n```python\nimport random\n\ndef mixed(n_req=200, tp=0.20, step=0.025, m=128, stall=0.45,\n          slo_ttft=0.6, slo_tpot=0.045):\n    ok, tpot_sum = 0, 0.0\n    for _ in range(n_req):\n        ttft = tp + stall                 # 预填充干扰计入 TTFT\n        tpot = step + stall / 4          # 同批停顿抬高 TPOT\n        tpot_sum += tpot\n        if ttft <= slo_ttft and tpot <= slo_tpot:\n            ok += 1\n    return ok / n_req, tpot_sum / n_req\n\ndef disaggregated(n_p=2, n_d=16, tp=0.20, step=0.025, m=128,\n                  transfer=0.005, n_req=200, slo_ttft=0.6, slo_tpot=0.045):\n    # 用排队论粗近似：到达率相对服务率越高，排队越长\n    util_p = min(0.95, n_req * tp / (n_p * 60.0))\n    util_d = min(0.95, n_req * m * step / (n_d * 80.0))\n    q_p = util_p / (1 - util_p) * tp * 0.5\n    q_d = util_d / (1 - util_d) * step * 2.0\n    ok = 0\n    for _ in range(n_req):\n        ttft = q_p + tp + transfer + q_d\n        if ttft <= slo_ttft and step <= slo_tpot:\n            ok += 1\n    return ok / n_req, util_p, util_d\n\nif __name__ == '__main__':\n    random.seed(1)\n    print('mixed', mixed())\n    for nd in (8, 16, 24):\n        print('disagg n_d=', nd, disaggregated(n_d=nd))\n```\n\n预期结果：混跑在较强预填充干扰下 SLO 达成率为 0；分离部署在 n_d=8 时仍为 0，增到 16 与 24 时升到 1.0 并饱和，解码池利用率由 0.95 降到 0.5 与 0.33，对应排队缩短。实验是离散事件的粗近似，用于说明 goodput 与配比的耦合，而非精确仿真。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三类落地场景\n**长输入短输出的 RAG**：预填充开销大、解码短，配比偏向预填充池；传输量随提示长度线性增长，需要评估 512 MiB 量级状态搬运是否抵消收益，并观察 [首 Token 延迟](course:ttft)。\n\n**长输出对话**：解码池占主导，配比接近第 3 节数值例子中的 1:16；解码池可用较小张量并行度换取更多 KV 槽位，容量估算见 [容量规划](course:capacity-planning)。\n\n**负载漂移明显的服务**：两池独立伸缩，按到达率与平均输出长度动态调整 N_p/N_d；以 KV 为中心的架构还能把前缀复用与过载拒绝统一到 KV 池层，减少重复预填充。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与边界\n| 维度 | 优势 | 代价 / 边界 | 常见误用 |\n|---|---|---|---|\n| SLO | 两阶段干扰消除，goodput 提升 | 增加 T_transfer 与两段排队 | 用裸吞吐替代 goodput 评估 |\n| 伸缩 | 两池可独立扩缩与选并行策略 | 配比需随负载动态调整 | 固定配比应对漂移负载 |\n| 状态 | 交接后预填充实例立即释放 | 需 KV 传输一致性与失败重试 | 假设传输无开销 |\n| 复用 | KV 池可统一前缀复用与拒绝 | 架构与调度复杂度显著上升 | 小规模集群强行分离 |\n\n适用边界：集群规模小、请求量低或网络带宽不足时，传输与额外排队会吃掉收益；提示很短时 T_transfer 相对 T_prefill 的比例上升，分离不划算。\n\n> **研究状态：** 阶段分离是活跃的系统研究方向，DistServe、Splitwise、Mooncake 等工作的 goodput 提升与最优配比来自各自的模型、硬件与负载；属于有证据边界的工程实证，涉及具体加速比与配置请回查原文实验条件。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n**动因**：[预填充与解码](course:prefill-and-decode) 给出两阶段算术强度与带宽模型，是分离部署成立的物理依据。\n\n**搬运对象**：[KV 缓存](course:kv-cache) 的每 Token 字节数公式直接决定第 3 节的 T_transfer，也决定以 KV 为中心的架构设计。\n\n**指标**：[首 Token 延迟](course:ttft) 给出 SLO 分解，本课把排队、预填充、传输与首 Token 开销合并进同一条 TTFT 式子。\n\n**规模**：[容量规划](course:capacity-planning) 提供按到达率、服务率与利用率估算实例数的方法，可用于动态配比。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践\n目标：观察配比、传输开销与 goodput 的关系。\n\n步骤：1) 运行脚本，记录 mixed 与三档 n_d 的 SLO 达成率；2) 把 transfer 从 0.005 增到 0.1，记录达成率何时跌破混跑方案；3) 把 m 从 128 改成 16（短输出），重新估算 N_p/N_d 并调整 n_d，观察配比漂移；4) 按第 3 节公式计算 n=4096 的 KV_transfer_bytes，换算不同 B_net 下的传输耗时。\n\n预期观察：传输开销存在明确临界点；输出长度变化会显著改变最优配比；解码池不足时排队项主导 TTFT。\n\n思考题一：为什么 goodput 比 Token/s 更适合评估阶段分离？提示：考虑高吞吐但大量请求 TTFT 超标的情况。思考题二：以 KV 为中心的架构为什么能同时改善复用与过载？自检要点是 KV 池统一了状态存放、命中判定与准入拒绝。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：阶段分离解决的核心冲突是什么？\n考察点：资源与 SLO。回答要点：预填充算力受限、解码带宽受限，二者对并行策略与批次大小要求相反；混跑导致生成停顿与 SLO 冲突，分离后两池独立优化与伸缩。\n\n### 问题二：goodput 与吞吐有什么区别？\n考察点：评估口径。回答要点：吞吐只数生成 Token 数，goodput 只统计同时满足 TTFT 与 TPOT SLO 的请求；分离部署的收益应以后者衡量。\n\n### 问题三：如何估算 KV 传输开销，何时分离不划算？\n考察点：传输模型。回答要点：KV_transfer_bytes = 2 × L × h_kv × head_dim × n × bytes_per_elem，耗时约等于字节数/B_net 加固定开销；当传输与额外排队超过消除干扰与独立伸缩的收益，或提示很短、网络较慢时不划算。\n\n### 问题四：两池为什么可以用不同并行策略？\n考察点：策略选择。回答要点：预填充偏算力，可用较大张量并行度；解码偏带宽与容量，宜用较小并行度换取更多 KV 槽位；交接后两池生命周期解耦，各自独立配置。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n先读 DistServe 论文，重点看 goodput 定义、并行策略搜索与 KV 传输开销，对应第 3 节公式与第 5 节脚本；再读 Splitwise，关注它对两阶段资源需求差异的测量与机池划分依据。\n\n接着读 Mooncake，理解以 KVCache 为中心的架构如何统一状态存放、调度与过载拒绝；最后读 Sarathi-Serve，把它作为「不分离、靠无停顿批处理缓解干扰」的对照方案，比较两种思路的适用边界。\n\n四篇论文的 goodput 提升与最优配比来自不同模型、硬件与负载，属于有条件的工程实证；引用具体数值前请回查原文实验条件，涉及硬件规格的信息以最新官方资料为准。"
+        }
+      ],
+      "related_courses": [
+        "prefill-and-decode",
+        "kv-cache",
+        "ttft",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://arxiv.org/abs/2401.09670",
+          "kind": "paper",
+          "note": "提出预填充与解码分离部署，重点读 goodput 定义、并行策略搜索与 KV 传输开销。"
+        },
+        {
+          "title": "Splitwise: Efficient generative LLM inference using phase splitting",
+          "url": "https://arxiv.org/abs/2311.18677",
+          "kind": "paper",
+          "note": "刻画两阶段的资源需求差异并做相分离，重点读阶段特征测量与机池划分。"
+        },
+        {
+          "title": "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving",
+          "url": "https://arxiv.org/abs/2407.00079",
+          "kind": "paper",
+          "note": "以 KV 缓存为中心的解耦架构，重点读 KVCache 池、调度与过载拒绝策略。"
+        },
+        {
+          "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+          "url": "https://arxiv.org/abs/2403.02310",
+          "kind": "paper",
+          "note": "提出无停顿批处理与 SLO 权衡，重点读 stall-free batching 与吞吐-延迟实验。"
+        }
+      ]
+    }
+  ]
+}

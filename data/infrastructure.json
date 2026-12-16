@@ -1,0 +1,1852 @@
+{
+  "schema_version": "1.0",
+  "module_id": "infrastructure",
+  "courses": [
+    {
+      "id": "python-for-ai",
+      "title": "Python for AI Engineering",
+      "title_zh": "AI 工程中的 Python",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 25,
+      "prerequisites": [],
+      "tags": [
+        "Python",
+        "NumPy",
+        "GIL",
+        "向量化"
+      ],
+      "summary": "理解 Python 在 AI 工程中作为控制层的真实职责：对象模型、GIL、strides 与广播如何决定数据加载和算子调用的性能，学会用零拷贝视图与批量运算把解释器开销压到最低。",
+      "learning_objectives": [
+        "解释 CPython 对象模型与 GIL 对数据加载并发的影响",
+        "用 strides 公式计算任意视图的字节偏移并判断是否为拷贝",
+        "推导广播规则并说明其零拷贝实现",
+        "编写可复现脚本量化解释器循环与批量运算的开销差异"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定位\nPython 在 AI 工程中不是数值计算的执行者，而是描述计算、组织数据的控制层。真正做矩阵乘的是底层 C/C++/CUDA 库，Python 负责张量形状、计算图装配与实验编排。一个具体例子：对长度 1000000 的 float32 数组逐元素加 1，纯 Python 循环要走一百万次解释器分派，而把同一段内存交给向量化内核只发起一次调用，常见差距在 10 到 50 倍量级；这不是语言玄学，而是每次操作是否付出 PyObject 装箱与字节码分派开销的差别。\n\n### 边界\n本课关注 Python 运行时与数组内存模型如何决定 AI 代码的性能，不讨论模型结构，也不重复 [PyTorch 内部机制](course:pytorch-internals) 中的 dispatcher 与 autograd 细节。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 历史痛点\n深度学习早期若用 C++ 直接写每一层前向与反向，改一次网络结构就要重编译、重跑类型检查，研究迭代被工程成本拖住。Python 的动态类型与交互式 REPL 让改一行、看一次结果成为可能，代价是把数值密集型循环整体推给底层库。\n\n### 常见失败模式\n- 在 Python 层用 for 循环逐元素处理张量，GPU 每次只收到一个标量操作，kernel launch 开销远大于计算本身。\n- 误以为多线程能加速 CPU 预处理：CPython 的全局解释器锁让纯 Python 字节码在同一进程内串行，线程只在释放 GIL 的 I/O 或 C 扩展里才真正并行。\n- 无意触发拷贝：列表转数组、非连续切片、错误的 dtype，都会在数据加载路径上产生额外分配与带宽占用。\n- 把 Python 对象列表直接喂给训练循环，每批次都做一次装箱与拆箱，数据加载成为瓶颈。\n\n这些现象指向同一约束：Python 层的循环次数必须远小于底层内核处理的元素数。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 对象模型与 GIL\nCPython 中每个值都是 PyObject，含引用计数与类型指针，解释器逐条分派字节码；GIL 保证同一时刻只有一个线程执行字节码。C 扩展可在计算期间释放 GIL，这正是 BLAS 与设备内核能够并发的原因。\n\n### ndarray 的 strides\n数组不是二维表格，而是一段连续内存加上形状与步长元数据：\n\n```math\noffset(i_0, i_1, ...) = storage_offset + \\sum _k i_k \\times  strides[k]\n```\n\n其中 $i_k$ 是第 k 维下标，`strides[k]` 是沿该维移动一个元素需跳过的字节数，`storage_offset` 是相对底层存储起点的偏移。例如 shape 为 (3,4)、dtype 为 float32（每元素 4 字节）的 C 连续数组，strides = (16, 4)：访问 `[2,3]` 的字节偏移是 2×16 + 3×4 = 44。转置只是把 strides 换成 (4,16)，不搬动任何数据，所以视图是零拷贝的。\n\n### 广播规则\n两个形状从尾部对齐，逐维要求相等或其中一个为 1，缺失维视为 1，结果形状取逐维最大值。shape (3,1) 与 (1,4) 广播成 (3,4)，实现上把长度为 1 的维步长设为 0 以重复读取同一地址，因此广播同样不复制数据。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nPython 脚本 / 训练循环\n      │  张量 API 调用（形状、dtype、device 校验）\n      ▼\nPython 前端绑定（C 扩展模块）\n      │  释放 GIL，传入数据指针 + strides\n      ▼\nATen / BLAS / 自定义算子\n      │  按 stride 生成内存访问或启动 kernel\n      ├──▶ CPU 向量指令（SIMD）\n      └──▶ CUDA kernel（异步入队 stream）\n      │\n      ▼\n结果写回底层 Storage，Python 只持有元数据视图\n```\n\n数据流要点：Python 侧只传元数据与小对象，大数据始终留在底层缓冲区；调用返回后 stream 上的计算可能尚未完成，必须有同步点才能保证读到最终结果。这也解释了为什么打印一个设备张量会隐含一次同步，进而扭曲计时结果。组件职责上，绑定层负责参数校验与 GIL 管理，算子层负责调度，硬件层负责执行；时序上必须区分入队与完成两个阶段。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：手写 strides 与广播检查\n下面脚本只用标准库，模拟 ndarray 的索引偏移与广播规则。\n\n```python\ndef offset(shape, strides, index, storage_offset=0):\n    # 逐维下标乘步长求和；纯计算，不触碰真实内存\n    if len(index) != len(shape):\n        raise ValueError('rank mismatch')\n    for i, s in zip(index, shape):\n        if not (0 <= i < s):\n            raise IndexError('out of bounds')\n    return storage_offset + sum(i * st for i, st in zip(index, strides))\n\ndef broadcast(a, b):\n    # 尾部对齐，逐维取最大值，1 可与任意维兼容\n    out = []\n    for x, y in zip(reversed(a), reversed(b)):\n        if x != y and x != 1 and y != 1:\n            raise ValueError('not broadcastable')\n        out.append(max(x, y))\n    pad = abs(len(a) - len(b))\n    longer = a if len(a) > len(b) else b\n    return tuple(longer[:pad]) + tuple(reversed(out))\n\nshape, strides = (3, 4), (16, 4)        # float32, C 连续\nprint('offset([2,3]) =', offset(shape, strides, (2, 3)))  # 44\nprint('transpose strides =', (strides[1], strides[0]))    # (4, 16)\nprint('broadcast =', broadcast((3, 1), (1, 4)))          # (3, 4)\n```\n\n预期输出：$\\operatorname{offset}([2,3]) = 44$、`transpose strides = (4, 16)`、`broadcast = (3, 4)`。把 strides 改成 (4,16) 后再算同样的 `[2,3]`，得到 2×4 + 3×16 = 56，说明同一份内存在不同视图下被解释成不同元素，视图正确性完全依赖 strides 而非数据搬移。\n\n### 可复现：循环开销\n用标准库 `timeit` 对比纯 Python 循环累加与 `array.array` 构造后一次性求和，可以观察解释器分派次数带来的数量级差异；若机器装有 NumPy，加入 `arr + 1.0` 会再快一个数量级。测量须在同一进程、同样数据规模下进行，并区分冷启动与稳态。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 数据加载流水线\n训练时让多个 worker 进程各自读文件与解码，主进程只负责组 batch：多进程绕开 GIL，代价是进程间需要序列化或共享内存。worker 数通常从 CPU 物理核数出发调整，观察设备利用率是否随 worker 数上升而饱和。若解码函数完全由 C 扩展实现且已释放 GIL，线程池反而更省内存，这是需要实测的取舍。\n\n### 批量预处理向量化\n把对每条样本做归一化改写成对整个 batch 做一次矩阵运算，Python 层循环次数从 batch_size 降到 1。构造 padding 与 attention mask 时尽量用切片与广播组合，避免逐条拼接 Python 列表；一个长度固定的 mask 可以用一次广播比较生成，而不是嵌套循环填充。\n\n### 与底层扩展衔接\n自定义算子应把 Python 端限制在参数校验与元数据计算，把数据密集部分放进 C++/CUDA；绑定层如何与自动微分交互属于 [PyTorch 内部机制](course:pytorch-internals) 的范畴，本课不重复其推导。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 收益 | 代价与边界 |\n|---|---|---|\n| 开发效率 | 动态类型、交互调试、生态齐全 | 运行时才暴露形状与 dtype 错误 |\n| 计算吞吐 | 一次调用触发高度优化的底层内核 | Python 层循环次数必须极小 |\n| 并发 | C 扩展可释放 GIL，多进程可并行 | 纯 Python 线程无法利用多核算力 |\n| 内存 | 视图与广播零拷贝 | strides 不直观，隐式拷贝难察觉 |\n| 可复现 | 依赖清单易固化 | BLAS 线程数与解释器版本影响性能和数值 |\n\n常见误用：给异步设备算子计时却没有同步；把非连续视图直接传给要求连续内存的底层内核而不检查 `is_contiguous`；认为多线程数据加载一定优于多进程。三者都源于把控制层的语义误当成执行层的语义。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 张量元数据\n[PyTorch 内部机制](course:pytorch-internals) 把本课讲的 strides 与 storage 进一步封装成 TensorImpl，并加上自动微分与算子分派；本课只解释 Python 侧为什么视图零拷贝。\n\n### GIL 与操作系统调度\n[Linux 系统与性能基础](course:linux-performance) 讲进程、cgroup 与 NUMA，是理解为什么用多进程而不是多线程的下层依据；本课讲的是解释器锁这一层的约束，两者叠加才构成完整的并发图景。\n\n### 内存层次\n[GPU 架构](course:gpu-architecture) 说明 SM、warp 与显存层次，解释了为何把计算下推到设备后 Python 层开销可以忽略；两者是控制面与执行面的关系，不要混为一谈。\n\n### 异构编程入口\n[CUDA 基础](course:cuda-basics) 是底层库没有现成算子时自己写内核的下一步；本课负责说明从 Python 到设备代码之间究竟传递了哪些元数据。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n验证 strides 决定视图语义，并量化解释器循环的开销。\n\n### 步骤\n1. 保存并运行 implementation 中的 $\\operatorname{offset}$ 与 `broadcast` 脚本，确认三行预期输出。\n2. 把 strides 改为 (4,16)，计算 `[2,3]` 的偏移，解释与转置的关系。\n3. 用标准库 `timeit` 分别测量 Python 循环累加 200000 个元素，以及 `array.array` 构造后一次性求和，记录比值。\n4. 若装有 NumPy，加入向量化版本，观察第三个数量级。\n\n### 预期观察\n循环版本耗时随元素数线性增长且常数很大；批量版本几乎只有一次分派。strides 改变后偏移变化但底层内存不变。\n\n### 思考题\n- 为什么增加线程数不能加速纯 Python 的解码函数？提示：检查解码期间 GIL 是否被释放。\n- 为什么打印一个设备张量会让前后两次计时失真？提示：考虑异步入队与隐式同步。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：GIL 对训练代码意味着什么\n考察点：解释器锁与 C 扩展释放 GIL 的边界。\n回答要点：同一进程内纯 Python 字节码串行；数值库与设备调用期间会释放 GIL，因此计算可并行；含 Python 逻辑的 I/O 与解码仍需多进程或异步 I/O。\n\n### 问题二：view 与 copy 的区别\n考察点：strides 元数据与数据共享。\n回答要点：view 只改 sizes、strides 与 storage_offset，共享底层存储，修改互相可见；非连续视图传入要求连续内存的算子时会触发隐式拷贝。\n\n### 问题三：广播为何不额外占内存\n考察点：步长为零的语义。\n回答要点：广播把长度为 1 或缺失维的步长设为 0，读取时重复同一地址；结果形状取逐维最大，只有真正物化输出时才分配新内存。\n\n### 问题四：自定义算子为什么不该写在 Python 层\n考察点：kernel launch 开销与数据局部性。\n回答要点：逐元素循环产生大量小任务与装箱开销，无法利用 SIMD 和显存带宽；应把密集计算放进 C++/CUDA，Python 只保留校验与元数据计算。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Python/C API 参考手册中引用计数与解释器锁相关章节，理解每个值的对象开销；再读 concurrent.futures 文档，确认进程池与线程池的适用边界；然后查 PyTorch 张量文档中 view、stride、contiguous 与 dtype 的说明，把本课公式对应到真实 API；最后用 PyTorch 论文了解命令式前端如何把 Python 控制流与高性能内核结合起来。阅读重点始终放在哪些操作不复制数据，而不是记忆 API 名称。"
+        }
+      ],
+      "related_courses": [
+        "pytorch-internals",
+        "linux-performance",
+        "gpu-architecture",
+        "cuda-basics"
+      ],
+      "references": [
+        {
+          "title": "Python/C API reference manual",
+          "url": "https://docs.python.org/3/c-api/index.html",
+          "kind": "docs",
+          "note": "重点读引用计数与全局解释器锁相关章节，理解 PyObject 的对象开销。"
+        },
+        {
+          "title": "concurrent.futures — Launching parallel tasks",
+          "url": "https://docs.python.org/3/library/concurrent.futures.html",
+          "kind": "docs",
+          "note": "重点看 ProcessPoolExecutor 与 ThreadPoolExecutor 的差异及适用场景。"
+        },
+        {
+          "title": "torch.Tensor documentation",
+          "url": "https://pytorch.org/docs/stable/tensors.html",
+          "kind": "docs",
+          "note": "重点查 view、stride、contiguous 与 dtype 的语义。"
+        },
+        {
+          "title": "PyTorch: An Imperative Style, High-Performance Deep Learning Library",
+          "url": "https://arxiv.org/abs/1912.01703",
+          "kind": "paper",
+          "note": "重点读命令式前端与性能设计部分，理解 Python 控制层与内核的分工。"
+        }
+      ]
+    },
+    {
+      "id": "pytorch-internals",
+      "title": "PyTorch Internals",
+      "title_zh": "PyTorch 内部机制",
+      "module_id": "infrastructure",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 40,
+      "prerequisites": [
+        "python-for-ai"
+      ],
+      "tags": [
+        "PyTorch",
+        "autograd",
+        "dispatcher",
+        "TensorImpl"
+      ],
+      "summary": "拆开 PyTorch 的张量实现、动态计算图与算子分派机制，理解 eager 模式下一次前向到底建立了什么、反向如何被调度，并能自己实现一个最小的动态自动微分引擎。",
+      "learning_objectives": [
+        "描述 TensorImpl 的元数据字段与 storage 共享、版本计数机制",
+        "推导动态计算图中梯度节点的构建与反向拓扑执行顺序",
+        "解释 dispatcher 如何按 key 组合选择 Autograd/CUDA 内核",
+        "实现可运行的最小标量自动微分并验证梯度数值"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义与位置\nPyTorch 的张量不是一块裸内存，而是一组元数据加一个可被多个视图共享的底层存储；autograd 在前向过程中动态记录算子及其输入输出关系，形成一张随 Python 控制流变化的计算图；dispatcher 再把一次 API 调用路由到具体设备与自动微分内核。一个具体数字：shape 为 (1024,1024) 的 float32 张量占 4 MiB 数据，对它做 `view` 或转置只产生新的形状与步长对象，不新增这 4 MiB，因此同一份数据可以被几十个视图引用。\n\n### 边界\n本课讲框架内部机制与状态变化，不涉及 kernel 内部如何并行（属于 [CUDA 编程](course:cuda-programming)），也不讲多进程梯度同步（属于 [分布式训练](course:distributed-training)）。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 静态图的痛点\n早期框架要求先定义完整计算图再执行，调试时无法在中间插入打印，条件与循环要改写为图算子，研究迭代成本很高。命令式 eager 模式让每一步立即求值、每一步都可被 Python 控制流包围，代价是每次算子调用都要承担分派、图节点分配与引用计数维护的开销。\n\n### 失败的边界\n- 显存生命周期不透明：为反向保存的中间张量在 `loss.backward()` 之前一直占用显存，训练时的 OOM 往往来自保存量而非权重。\n- in-place 操作破坏梯度：若某张量被反向需要，原地写入会让已保存的旧值失效，框架用版本计数器检测并报错。\n- 算子组合爆炸：同一数学语义要覆盖 CPU/CUDA、多种 dtype、是否需要梯度，若没有统一分派层，内核数量会随组合数相乘。\n- 小算子密集的 Python 循环会让分派开销超过计算本身，大量细碎内核常使设备利用率极低。\n\n动态图解决的是可调试性与表达力，没有免费消除这些代价。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 张量的状态账本\n一次 `t = torch.empty(1024, 1024)` 之后，TensorImpl 至少记录 sizes、strides、storage_offset、dtype、device、指向 Storage 的引用以及版本计数器。视图操作只改前三项并增加一次引用；in-place 写入递增版本计数，autograd 保存张量时记录当时的版本，反向读取时若版本变化即抛错。\n\n### 自动微分的链式法则\n设线性层 $y = xW$，损失 $L$ 对输出的梯度为 $G = \\partial L/\\partial y$，则\n\n```math\n\\partial L/\\partial W = x^T G,  \\partial L/\\partial x = G W^T\n```\n\n其中 $x$ 形状 (B,D)，$W$ 形状 (D,K)，$G$ 形状 (B,K)，于是 $x^{T}G$ 为 (D,K)，与权重同形。每个算子在前向时创建一个 Node，保存输入张量或必要的中间值，并登记一条从输出指向该 Node 的边；反向从损失节点出发按拓扑序执行各 Node 的 backward 函数，把局部梯度累加到输入的 $\\mathrm{grad}$ 上。\n\n### 分派键的组合\n一次调用携带一组 dispatch key，例如 Autograd、CUDA、Dense；dispatcher 按优先级取最高优先级且注册了实现的 key，先落入 Autograd 内核记录图，再重定向到 CUDA 内核执行计算。数学公式与内核实现的复杂度也在此分层：以 (B,D)×(D,K) 的矩阵乘为例，标量乘加次数为 2×B×D×K，B=32、D=1024、K=1024 时约 6.7×10⁷ 次，这是内核层要优化的量级，而分派层只付出常数开销。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nPython 调用 torch.matmul(x, W)\n        │  参数校验、推导输出 shape/dtype\n        ▼\nDispatcher（按 key 优先级选内核）\n        │\n        ├──▶ Autograd kernel：创建 Node，保存输入，登记边\n        │            │ 重定向到实际计算内核\n        │            ▼\n        └──▶ ATen / CUDA kernel：读 storage，按 strides 取数\n                     │  结果写入新 StorageImpl\n                     ▼\n             返回带 grad_fn 的 Tensor（视图共享或新分配）\n                     │\n        loss.backward() ──▶ 拓扑排序 ──▶ 依次执行 Node.backward\n                     │\n                     ▼\n             梯度累加到叶子 `x.grad` / `W.grad`，图默认释放\n```\n\n时序要点：前向阶段只建图与执行内核，不计算梯度；反向阶段按拓扑逆序消费已保存张量，执行完默认释放图，因此第二次对同一 loss 反传需要保留图。组件职责上，dispatcher 决定去哪里算，autograd 决定要记什么，ATen 决定怎么算；显存账本则由 Storage 引用计数与保存张量共同决定。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行：最小动态自动微分引擎\n下面只用标准库实现标量 Value、局部梯度与拓扑反向，可直接运行。\n\n```python\nclass Value:\n    def __init__(self, data, prev=(), op=''):\n        self.data, self.grad, self.prev, self.op = data, 0.0, set(prev), op\n        self._backward = lambda: None\n\n    def __add__(self, o):\n        o = o if isinstance(o, Value) else Value(o)\n        out = Value(self.data + o.data, (self, o), '+')\n        def _b():\n            self.grad += out.grad\n            o.grad += out.grad\n        out._backward = _b\n        return out\n\n    def __mul__(self, o):\n        o = o if isinstance(o, Value) else Value(o)\n        out = Value(self.data * o.data, (self, o), '*')\n        def _b():\n            self.grad += o.data * out.grad\n            o.grad += self.data * out.grad\n        out._backward = _b\n        return out\n\n    def backward(self):\n        topo, seen = [], set()\n        def build(v):\n            if v not in seen:\n                seen.add(v)\n                for p in v.prev: build(p)\n                topo.append(v)\n        build(self)\n        self.grad = 1.0\n        for v in reversed(topo): v._backward()\n\na, b = Value(2.0), Value(-3.0)\nc = a * b + Value(1.0)       # c = -5\nc.backward()\nprint('c =', c.data, 'da/db =', a.grad, b.grad)   # -5, -3, 2\n```\n\n预期输出：`c = -5.0 da/db = -3.0 2.0`。这里 $\\partial c/\\partial a = b = -3$、$\\partial c/\\partial b = a = 2$，与链式法则一致；拓扑序保证一个节点的梯度被其所有后继累加完之后才继续向前传播。\n\n### 可验证：存储共享与版本计数\n若装有 PyTorch，可用 `y = x.view(-1)` 后比较 `x.storage().data_ptr() == y.storage().data_ptr()` 验证零拷贝；再对 $x$ 做原地加一并观察 $y$ 同步变化，最后在 `x.requires_grad_(True)` 的图上原地写入触发版本计数报错。这组观察分别对应本课的三个状态字段，不是 API 记忆题。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 自定义算子\n当内置算子缺少某个融合操作时，可继承 `torch.autograd.Function` 实现 forward 与 backward，让 dispatcher 自动把新算子纳入 autograd 键；关键是 backward 必须返回与 forward 输入一一对应的梯度，并正确处理 `ctx.save_for_backward` 的生命周期。\n\n### 图捕获与编译\n`torch.compile` 一类工具会尝试把 eager 的多次分派合并为更大的图，以减少 Python 与分派开销。\n> **研究状态：** 图捕获对动态控制流、自定义算子与副作用的支持仍在演进，能否获得加速取决于算子构成与形状稳定性，务必在自己的模型上实测，不要把编译当成必然收益。\n\n### 显存排查\n遇到 OOM 时先区分权重、梯度、优化器状态与为反向保存的激活：后者随 batch size 与层数线性增长。用检查点重计算可以拿时间换显存，其代价是前向被重复执行，属于 [性能剖析](course:profiling) 与训练策略的交叉话题。\n\n### 梯度累加与叶子节点\nautograd 不会为每个中间张量保留 $\\mathrm{grad}$：只有 `requires_grad=True` 且为叶子（用户直接创建、非算子输出）的张量在反向结束后累积梯度并保留，中间张量的梯度默认释放。若某个中间张量需要被观察，可挂 `retain_grad()` 或注册 hook；hook 在对应 Node 执行时被调用，因此看到的是该节点产出的局部梯度而非最终累加值。数值例子：$y = x*x$ 且 $x$ 为 3 元素叶子张量，`y.sum().backward()` 后 `x.grad` 形状与 $x$ 相同且每个元素为 2x；若不调用 `zero_grad` 就连续反传两次，梯度会累加成 4x，这正是训练循环必须显式清零梯度的原因。\n\n### 推理与无梯度路径\n纯推理时用 `torch.no_grad()` 或推理模式可跳过建图，省下 Node 分配与为反向保存张量的显存；这比图编译更直接，因为它不改变算子内核，只是关掉 autograd 这一层。数值例子：对形状 (32,1024,1024) 的 float32 张量做逐元素算子，建图路径会额外保存一份输入供反向使用，量级约 128 MiB，无梯度路径无需保存。注意这只影响框架层账本，内核自身的读写字节数不变，因此收益随算子数与张量大小变化，应与 [性能剖析](course:profiling) 的实测快照一起判断。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| 命令式动态图 | 调试直观、支持任意 Python 控制流 | 每次调用有分派与建图常数开销 |\n| 视图与共享存储 | reshape 与转置零拷贝、显存省 | 非连续视图可能触发隐式拷贝 |\n| 版本计数 | 能及时检出破坏梯度的原地写 | 报错信息对初学者不直观 |\n| dispatcher 分层 | 用 key 组合避免内核数量相乘 | 自定义内核需注册到正确 key |\n| 图捕获编译 | 有机会减少小 kernel 开销 | 动态控制流与形状变化下收益不确定 |\n\n常见误用：在 `no_grad` 之外做纯推理，白建一张图；对已参与反向的张量做原地更新；把分派开销归咎于设备算力不足。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 控制层与元数据\n[AI 工程中的 Python](course:python-for-ai) 解释了 strides、GIL 与向量化，本课把 strides 装进 TensorImpl 并补上 autograd 与分派，属同一条链的前后端。\n\n### 内核层\n[CUDA 编程](course:cuda-programming) 讲 tiling、共享内存与占用率，是 dispatcher 最终落到设备内核之后的执行细节；本课只到 ATen 调用边界为止。\n\n### 多卡扩展\n[分布式训练](course:distributed-training) 的 DDP 在反向结束时插入梯度同步钩子，本质是对 autograd 引擎的扩展；本课解释钩子挂在哪，后者解释同步什么。\n\n### 观测\n[性能剖析](course:profiling) 用时间线与显存快照验证本课的分派开销与保存张量假设，两者是机制与证据的关系。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n从零实现动态自动微分，并用数值梯度交叉验证。\n\n### 步骤\n1. 运行 implementation 的 `Value` 引擎，确认 $c = -5.0$ 与梯度 `-3.0 2.0`。\n2. 增加表达式 $d = c * c + a$，手工写出 $\\partial d/\\partial a$ 与代码输出比对。\n3. 用有限差分 $(f(a+h)-f(a-h))/(2h)$、$h=1e-5$ 验证梯度，观察误差量级。\n4. 若装有 PyTorch，完成存储共享与版本计数的三组观察，记录报错信息。\n\n### 预期观察\n拓扑反向与有限差分在 1e-5 步长下误差约 1e-9 量级；原地写入被版本计数拦下，而非产生静默错误梯度。\n\n### 思考题\n- 为什么反向要按拓扑逆序而不是建图顺序？提示：考虑一个节点有多个后继时梯度必须先累加完。\n- 为什么第二次调用 `backward()` 会失败？提示：思考保存张量在何时释放。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：一次 view 到底分配了什么\n考察点：TensorImpl 元数据与 Storage 引用计数。\n回答要点：只新建形状、步长、存储偏移与一次引用，不复制数据；因此任意视图都会延长底层存储生命周期，最后一个视图释放才真正回收显存。\n\n### 问题二：autograd 保存了什么\n考察点：Node、边与 save_for_backward 的边界。\n回答要点：保存反向必需的输入或中间输出及版本计数，前向输出带 grad_fn 指向 Node；不需要梯度的输入不建边，反向时按拓扑逆序累加梯度。\n\n### 问题三：dispatcher 为什么按 key 分层\n考察点：组合爆炸与职责分离。\n回答要点：同一算子需覆盖设备、dtype、autograd 等维度，按 key 优先级选择注册内核可把相乘的组合变成少量分层内核；Autograd 键负责建图后再重定向到计算内核。\n\n### 问题四：如何定位训练中的显存增长\n考察点：区分权重、梯度、优化器状态与激活保存量。\n回答要点：先用快照按生命周期分类；若随 batch 增大而增长，多半是为反向保存的激活，可用重计算换显存，但会增加前向时间；同时检查是否误在推理路径保留图。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 PyTorch 论文建立命令式前端、自动微分与性能设计的整体图景；再读 ezyang 的 PyTorch internals 长文，重点看张量与 autograd 的 C++ 层结构；接着对照 torch.autograd 官方文档确认 Node、grad_fn、no_grad 的语义，并用 Extending PyTorch 文档理解自定义 Function 与内核注册；最后把图编译相关材料当作可选延伸，验证自己模型上究竟减少了哪些分派开销。读代码时始终追踪一次调用经过了哪些 key、保存了哪些张量。"
+        }
+      ],
+      "related_courses": [
+        "python-for-ai",
+        "cuda-programming",
+        "distributed-training",
+        "profiling"
+      ],
+      "references": [
+        {
+          "title": "PyTorch: An Imperative Style, High-Performance Deep Learning Library",
+          "url": "https://arxiv.org/abs/1912.01703",
+          "kind": "paper",
+          "note": "重点读命令式前端、自动微分设计与性能评估部分。"
+        },
+        {
+          "title": "PyTorch internals : ezyang blog",
+          "url": "https://blog.ezyang.com/2019/05/pytorch-internals/",
+          "kind": "engineering",
+          "note": "重点读张量、autograd 与 dispatcher 的 C++ 层结构说明。"
+        },
+        {
+          "title": "Automatic differentiation package - torch.autograd",
+          "url": "https://pytorch.org/docs/stable/autograd.html",
+          "kind": "docs",
+          "note": "重点查 grad_fn、no_grad、版本计数与保存张量的语义。"
+        },
+        {
+          "title": "Extending PyTorch",
+          "url": "https://pytorch.org/docs/stable/notes/extending.html",
+          "kind": "docs",
+          "note": "重点看自定义 autograd.Function 与扩展类型的注册方式。"
+        },
+        {
+          "title": "torch.Tensor documentation",
+          "url": "https://pytorch.org/docs/stable/tensors.html",
+          "kind": "docs",
+          "note": "重点查 view、stride、storage 与 dtype 的对应关系。"
+        }
+      ]
+    },
+    {
+      "id": "linux-performance",
+      "title": "Linux for AI Systems",
+      "title_zh": "Linux 系统与性能基础",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 30,
+      "prerequisites": [],
+      "tags": [
+        "Linux",
+        "cgroup",
+        "NUMA",
+        "进程调度"
+      ],
+      "summary": "掌握 AI 训练机上的 Linux 性能基础：进程与线程、虚拟内存与缺页、NUMA 本地性、cgroup 限额与 I/O 路径，能用 /proc 与标准库脚本定位数据加载和 CPU 亲和性造成的抖动。",
+      "learning_objectives": [
+        "解释 CFS 调度、上下文切换与 CPU 亲和性对训练抖动的影响",
+        "用虚拟内存与缺页机制说明数据加载路径上的拷贝开销",
+        "推导 NUMA 本地与远端访问及 cgroup 限额的约束",
+        "编写脚本读取 /proc 并测量顺序与随机读吞吐差异"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定位\nLinux 是 AI 训练机的宿主：训练进程、数据加载 worker、通信线程与存储 I/O 都要经过内核的调度、内存管理与 cgroup 限额。一个具体数字：常规页大小 4 KiB，启用大页时单页可达 2 MiB，页表项数量因此相差约 512 倍；这直接影响大张量与数据集遍历时的地址转换开销。\n\n### 边界\n本课讲单机操作系统层面的约束，容器如何复用这些机制属于 [容器化](course:docker)，集群编排属于 [Kubernetes 与 AI 集群](course:kubernetes)，网络与互联属于 [高性能计算](course:high-performance-computing)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n把 GPU 利用率低归咎于模型或算子之前，必须先排除宿主层：数据加载进程可能根本没拿到 CPU 时间，或被限流在某个 cgroup 配额内；内存不足时内核可能先回收页缓存再触发 OOM killer；NUMA 绑定错误会让进程反复跨插槽访问远端内存。\n\n### 失败模式\n- 数据加载 worker 数远超可用 CPU 配额，大量进程处于可运行但排队状态，上下文切换消耗反而增加，batch 到达时间抖动。\n- 把数据放在远端 NUMA 节点的内存上，设备 DMA 与 CPU 预处理都要跨互联，带宽下降且延迟不稳定。\n- 容器内存限额设置得比页缓存需求还小，读数据集变成反复的缺页与回写，吞吐骤降。\n- 用 `top` 看到 CPU 高就断定是计算瓶颈，实际可能是内核态软中断或 I/O 等待。\n\n这些问题的共同点是：训练框架看到的只是结果，根因在内核的调度与内存账本里。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 调度与上下文切换\nCFS 用虚拟运行时间衡量公平性，可运行任务在红黑树中按该值排序；时间片到期、阻塞或唤醒都会引发上下文切换，切换需保存寄存器、刷新部分缓存状态，因此高频切换会让有效算力下降。用 `sched_setaffinity` 把进程绑定到固定核可减少迁移带来的缓存失效。\n\n### 虚拟内存与缺页\n进程看到的是虚拟地址空间，访问未建立映射的页触发缺页，内核分配物理页并填页表；读文件默认先进入页缓存，再由内核拷贝到用户缓冲区，因此一次读取至少有内核态到用户态的一次拷贝。\n\n```math\n\\text{有效带宽}= \\text{数据量}/ (\\text{计算时间}+ \\text{等待}I/O \\text{时间}+ \\text{拷贝时间)}\n```\n\n分子是实际交付的字节数，分母是端到端耗时中各段之和。数值例子：某数据集每批 64 MiB，GPU 计算 20 ms，若等待 I/O 加上拷贝为 80 ms，则有效带宽只有 64 MiB / 0.1 s ≈ 640 MiB/s，设备有近 80% 的时间空闲；把等待压到 10 ms 后同样的 64 MiB 对应约 2.1 GiB/s，设备利用率明显改善。这个式子说明优化 I/O 与优化计算同样重要。\n\n### cgroup 与 NUMA\ncgroup v2 的 `cpu.max` 形如配额加周期，例如 `200000 100000` 表示每 100 ms 周期最多用 200 ms CPU 时间，即 2 核；超过即被限流到下一周期，表现为周期性停顿。NUMA 架构下每个插槽有本地内存，访问远端内存要跨互联，带宽与延迟都更差；`numactl` 或亲和性设置用于让进程、内存分配与设备尽量落在同一节点。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n训练主进程（GPU 提交）\n      │  提交 batch 请求\n      ▼\nDataLoader worker 进程组（CFS 调度 / cpu.max 限流）\n      │  读文件 → 缺页 → 页缓存命中或回磁盘\n      ▼\nNUMA 节点 0 本地内存 ◀──互联──▶ NUMA 节点 1 本地内存\n      │  解码、组 batch、页到用户态拷贝\n      ▼\n主机缓冲区 ──▶ 设备 DMA ──▶ GPU 显存\n      │\n      ▼\n计算完成后释放临时缓冲，等待下一批\n```\n\n数据流要点：数据从磁盘经页缓存进入用户态，再经一次拷贝到主机缓冲区，最后由 DMA 送到设备；每一步都可能被调度限流或 NUMA 远程访问拖慢。时序上，理想情况是 worker 在 GPU 计算当前 batch 时预取下一批，使等待 I/O 与计算重叠；若 worker 被限流，重叠失败，设备出现周期性空泡。组件职责上，内核负责页与调度，框架负责预取与缓冲复用。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行：读取宿主状态\n下面脚本只用标准库，读取进程状态与 CPU 亲和性，并测量顺序读与随机读的吞吐差异。\n\n```python\nimport os, time, random\n\ndef proc_summary():\n    out = {}\n    for line in open('/proc/self/status'):\n        if line.startswith(('VmRSS:', 'Threads:', 'voluntary_ctxt_switches:')):\n            k, v = line.split(':', 1)\n            out[k] = v.strip()\n    out['affinity_cpus'] = len(os.sched_getaffinity(0))\n    return out\n\ndef read_throughput(path, size=8 << 20, block=4096, random_order=False):\n    fd = os.open(path, os.O_RDONLY)\n    blocks = size // block\n    order = list(range(blocks))\n    if random_order: random.Random(0).shuffle(order)\n    t0 = time.perf_counter()\n    for b in order: os.pread(fd, block, b * block)\n    dt = time.perf_counter() - t0\n    os.close(fd)\n    return size / dt / (1 << 20)  # MiB/s\n\nprint('proc:', proc_summary())\nwith open('/tmp/alx_read_test.bin', 'wb') as f: f.write(os.urandom(8 << 20))\nprint('seq MiB/s =', round(read_throughput('/tmp/alx_read_test.bin'), 1))\nprint('rnd MiB/s =', round(read_throughput('/tmp/alx_read_test.bin', random_order=True), 1))\n```\n\n预期输出：`proc` 字典含 `VmRSS`、`Threads`、`voluntary_ctxt_switches` 与亲和 CPU 数；顺序读吞吐通常明显高于随机读（页缓存与预取生效时差距会缩小）。`voluntary_ctxt_switches` 增长快说明进程频繁阻塞等待 I/O 或锁，是数据加载瓶颈的直接证据。脚本中 `os.sched_getaffinity` 与 `/proc` 属 Unix 专有接口，Windows 上需改用对应亲和性 API。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 数据加载调优\nworker 数与预取深度要同时看 `cpu.max` 配额和物理核数：配额只有 2 核时开 16 个 worker 只会增加切换。把解码放在 worker 进程中可利用多核，但要注意进程间传递大数组会产生序列化或共享内存开销。\n\n### 绑核与本地性\n用 `taskset` 或 `numactl` 把数据加载与通信线程固定在靠近设备的 NUMA 节点，可减少跨插槽流量；判断依据是 `/proc` 与远端访问计数一类观测，而非盲目绑定。\n\n### 内存与容器限额\n容器内存限额要考虑页缓存与 pinned 缓冲：页锁定内存虽能加速 DMA，却计入限额且不可换出。检查 `ulimit`、cgroup `memory.max` 与 OOM 日志，往往比调整 batch size 更快定位问题。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 机制 | 收益 | 代价与边界 |\n|---|---|---|\n| CPU 亲和性 | 减少迁移与缓存失效 | 绑得过死会与通信线程争核 |\n| 多进程预取 | 绕开 GIL、重叠 I/O 与计算 | 进程间数据传递与内存翻倍 |\n| 页缓存 | 重复读数据集几乎零磁盘 I/O | 受容器内存限额约束 |\n| 大页 | 页表项减少、TLB 命中提高 | 配置与碎片管理更复杂 |\n| cgroup 配额 | 多租户隔离、可预测 | 配额过小造成周期性限流停顿 |\n\n常见误用：只看用户态 CPU 百分比就下结论；忽略 `iowait` 与内核态时间；在容器里按宿主机核数设置 worker 数而忽略 `cpu.max`。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 隔离机制\n[容器化](course:docker) 的 namespace 与 cgroup 正是本课机制的用户态封装；本课给的是内核语义，后者给的是如何声明式使用它们。\n\n### 集群视角\n[Kubernetes 与 AI 集群](course:kubernetes) 把这些限额变成可调度的资源请求与限制，是同一账本从单机到集群的延伸。\n\n### 设备侧\n[GPU 架构](course:gpu-architecture) 解释 DMA 之后显存层次与带宽如何决定上限；本课负责主机侧这段路径，两者合起来才是完整的数据通路。\n\n### 规模扩展\n[高性能计算](course:high-performance-computing) 用加速比与并行效率描述多节点扩展，其单机部分正是本课的调度与 NUMA 约束。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n用 /proc 与标准库观察调度、限额与 I/O 路径。\n\n### 步骤\n1. 运行 implementation 脚本，记录 `Threads`、`voluntary_ctxt_switches` 与亲和 CPU 数。\n2. 分别以顺序与随机顺序读取同一个 8 MiB 文件，记录 MiB/s 比值。\n3. 查看 `/sys/fs/cgroup/cpu.max` 与 `/sys/fs/cgroup/memory.max`，确认当前限额是否与 worker 数匹配。\n4. 用 `taskset -c` 限定脚本到 1 个核后重测吞吐，观察切换次数变化。\n\n### 预期观察\n随机读在无预取时明显更慢；绑核后切换次数下降但总带宽可能受单核限制；限额远小于 worker 数时出现可观察的周期性停顿。\n\n### 思考题\n- 为什么容器里按宿主机核数开 worker 会变慢？提示：对照 `cpu.max` 的配额与周期。\n- 为什么页缓存命中率高时顺序与随机读差距会缩小？提示：思考磁盘寻道与预取分别贡献了什么。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：GPU 利用率低如何从宿主层排查\n考察点：调度限流、I/O 等待与拷贝开销的区分。\n回答要点：先看 `cpu.max` 是否限流、上下文切换是否异常、`iowait` 与页缓存命中；再测顺序与随机读吞吐；最后确认预取是否与计算重叠，而不是直接调模型。\n\n### 问题二：NUMA 为什么影响训练\n考察点：本地与远端内存访问路径。\n回答要点：跨插槽访问需经互联，带宽更低、延迟更高；应让进程、内存分配与设备落在同一节点，并用远端访问计数验证。\n\n### 问题三：容器内存限额为何导致吞吐骤降\n考察点：页缓存与不可换出缓冲的账本。\n回答要点：页缓存与 pinned 内存都计入限额，限额不足会引发回收、缺页与回写，数据加载从缓存命中退化为反复磁盘 I/O。\n\n### 问题四：大页解决了什么、没解决什么\n考察点：TLB 与页表项数量。\n回答要点：单页从 4 KiB 到 2 MiB 使页表项约减少 512 倍，地址转换开销下降；但无法消除数据拷贝、调度限流与 NUMA 远程访问，需分别处理。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Control Group v2 文档弄清 `cpu.max`、`memory.max` 的配额语义；再看 namespaces 手册建立隔离视图，为后续容器课程做准备；然后用 sched_setaffinity 手册页确认绑核接口与错误码；最后把 Brendan Gregg 的 Linux Performance 当作排查地图，按 CPU、内存、I/O、网络四类逐项核对观测工具。阅读时把每个术语对应到本机 `/proc` 或 `/sys` 下的一个可读文件。"
+        }
+      ],
+      "related_courses": [
+        "docker",
+        "kubernetes",
+        "gpu-architecture",
+        "high-performance-computing"
+      ],
+      "references": [
+        {
+          "title": "Control Group v2 — The Linux Kernel documentation",
+          "url": "https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html",
+          "kind": "docs",
+          "note": "重点读 cpu.max 与 memory.max 的配额和限流语义。"
+        },
+        {
+          "title": "namespaces(7) - Linux manual page",
+          "url": "https://man7.org/linux/man-pages/man7/namespaces.7.html",
+          "kind": "docs",
+          "note": "重点看 pid、mnt、net、user 命名空间各自隔离了什么。"
+        },
+        {
+          "title": "sched_setaffinity(2) - Linux manual page",
+          "url": "https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html",
+          "kind": "docs",
+          "note": "重点看 CPU 亲和性掩码的设置与常见错误码。"
+        },
+        {
+          "title": "Linux Performance (Brendan Gregg)",
+          "url": "https://www.brendangregg.com/linuxperf.html",
+          "kind": "engineering",
+          "note": "按 CPU、内存、I/O、网络四类工具建立排查地图。"
+        }
+      ]
+    },
+    {
+      "id": "gpu-architecture",
+      "title": "GPU Architecture",
+      "title_zh": "GPU 架构",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 35,
+      "prerequisites": [
+        "linux-performance"
+      ],
+      "tags": [
+        "GPU",
+        "SIMT",
+        "occupancy",
+        "显存层次"
+      ],
+      "summary": "从 SIMT 执行模型、SM 与 warp、合并访存、占用率约束到显存层次，建立 GPU 的性能心智模型；能用可复现的资源账本脚本判断 kernel 是被算力、带宽还是并行度限制。",
+      "learning_objectives": [
+        "解释 SM、warp 与 SIMT 执行模型及分支发散的代价",
+        "推导合并访存与扇区传输的关系",
+        "用寄存器与共享内存约束计算占用率",
+        "区分算力受限与带宽受限两类瓶颈"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定位\nGPU 把晶体管预算主要用于大量简单执行单元与高带宽显存，而不是复杂控制逻辑与低延迟缓存。基本单位是流多处理器 SM，SM 内线程以 warp 为单位调度，一个 warp 由 32 个线程组成，同一条指令对 32 个数据通道同时执行。一个具体数字：32 个线程各自连续读取一个 float32，共 128 字节，正好对应 4 个 32 字节的访存扇区；若这 32 个地址分散在 32 个不同扇区，传输量会放大到 1024 字节。\n\n### 边界\n本课讲硬件执行模型与资源约束，如何写内核属于 [CUDA 基础](course:cuda-basics) 与 [CUDA 编程](course:cuda-programming)，算力与带宽的定量模型由 [算力与 Roofline 模型](course:flops-and-roofline) 展开。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n深度学习的核心运算是大规模矩阵乘与逐元素变换，数据量大而每元素计算规则简单，天然适合吞吐导向的并行硬件。CPU 少量强核在同样的访存量下难以提供足够算力，把计算搬到 GPU 后瓶颈往往转移到显存带宽与并行度。\n\n### 失败模式\n- kernel launch 与网格规模过小：只有几十个 block 时 SM 尚未填满，增加数据规模也无法提高吞吐。\n- 分支发散：warp 内线程走不同分支时，各路径被串行执行并屏蔽不参与的线程，有效并行度下降。\n- 非合并访存：跨步或随机索引让每次请求分散到多个扇区，带宽利用率骤降。\n- 寄存器或共享内存用得太多，导致 SM 上能同时驻留的 warp 数变少，无法通过调度隐藏访存延迟。\n- 把设备利用率百分比当作算力饱和证据：长时间等待显存也会显示为设备忙碌。\n\n这些现象不能用主频或核数解释，必须回到 warp 调度与内存层次。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### SIMT 与隐藏延迟\nSM 上同时驻留多个 warp，调度器在某个 warp 等待全局内存时切换到另一个已就绪的 warp，用并行度换延迟隐藏。占用率定义为\n\n```math\noccupancy = \\text{活跃}warp \\text{数}/ \\text{每}SM \\text{允许的最大}warp \\text{数}\n```\n\n分子由三项资源共同决定：寄存器总量、共享内存总量与每 SM 的 warp 槽位上限。若每线程用 $r$ 个寄存器、每 warp 32 线程，则寄存器约束给出 $\\operatorname{floor}(R_sm / (32 r))$ 个 warp；共享内存约束给出 $\\operatorname{floor}(S_sm / S_block) \\times warps_per_block$；最终取三者最小值。数值例子：设某 SM 有 65536 个寄存器、最大 64 个 warp，若每线程 64 个寄存器，则寄存器上限为 65536/(32×64) = 32 个 warp，占用率为 32/64 = 50%；把每线程寄存器降到 32 个，上限回到 64 个 warp，占用率可达 100%，但可能以更多溢出到本地内存为代价。\n> **研究状态：** 具体寄存器数、共享内存容量与 warp 上限随架构与计算能力版本变化，务必以对应版本的官方编程指南为准，本课只给约束形式。\n\n```math\n\\text{有效带宽}\\approx  \\text{合并请求传输字节}/ kernel \\text{执行时间}\n```\n\n分子是实际在显存与 SM 之间搬运的字节而非程序请求的逻辑字节，分母是 kernel 端到端时间。合并访存时逻辑字节约等于传输字节；发散时传输字节按扇区放大，于是有效带宽看起来下降。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nHost（CPU + 主机内存）\n      │  PCIe / NVLink：提交命令与拷贝\n      ▼\nGPU ── GPC ── SM ── warp 调度器 ── 32 个 lane\n      │              │      │\n      │              │      └──▶ 寄存器文件（每线程私有）\n      │              └──▶ 共享内存 / L1（block 内可见）\n      ▼\nL2 缓存（全卡共享）\n      │\n      ▼\nHBM 显存（数百 GB/s 到 TB/s 数量级，随型号变化）\n```\n\n数据流要点：全局加载先查 L1/L2，未命中才到 HBM；共享内存由 block 内线程显式管理，寄存器是 warp 调度的基本资源。组件职责上，SM 负责发射指令与切换 warp，L2 负责跨 SM 复用，HBM 提供带宽。时序上，一次全局加载的延迟可能被其它 warp 的计算覆盖，因此有空闲周期与带宽已用满是两件不同的事；判断方法是比较实测带宽与官方规格给出的数量级。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：占用率与带宽账本\n下面脚本只用标准库，按前述三项约束计算占用率，并估算一次逐元素 kernel 的带宽需求。\n\n```python\ndef occupancy(regs_per_thread, shared_per_block, warps_per_block,\n              regs_sm=65536, shared_sm=96 << 10, max_warps=64):\n    by_reg = regs_sm // (32 * regs_per_thread)\n    blocks = shared_sm // shared_per_block if shared_per_block else max_warps\n    by_shared = blocks * warps_per_block\n    return min(by_reg, by_shared, max_warps) / max_warps\n\ndef bandwidth_needed(n, bytes_per_elem=4, passes=3):\n    # 一次读 x、一次读 y、一次写 out\n    return n * bytes_per_elem * passes\n\nfor r in (32, 64, 128):\n    print('regs=', r, 'occupancy=', round(occupancy(r, 8 << 10, 8), 3))\nn = 1 << 24\nb = bandwidth_needed(n)\nprint('bytes =', b, 'GiB =', round(b / (1 << 30), 2))\n```\n\n预期输出：`regs=32` 时占用率 1.0，`regs=64` 时 0.5，`regs=128` 时 0.25；对 2²⁴ 个 float32 做三趟搬运约 3×2²⁴×4 = 201326592 字节，约 0.19 GiB。若实测 kernel 耗时 0.2 ms，则有效带宽约 1 TB/s 数量级，可与官方规格对照判断是带宽受限还是并行度受限。脚本中参数是可替换的假设值，不是任何具体型号的规格。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 选择 tile 与并行粒度\n分块大小要同时满足共享内存容量与占用率：tile 变大通常减少重复加载，但每 block 共享内存上升会压低可驻留 block 数。先用账本脚本扫描候选 tile，再用实测带宽确认。\n\n### 避免发散与随机索引\n把条件分支改成掩码计算或让分支以 warp 为边界对齐；索引尽量让相邻线程访问相邻地址，跨步访问可用共享内存转置来恢复合并性。\n\n### 混合精度与矩阵核心\n矩阵乘累加可通过低精度输入与专用矩阵核心显著提升吞吐，但需管理累加精度与缩放。\n> **时点声明：** 具体精度支持、峰值算力与显存带宽随硬件代际变化，应给数量级与公式并核对最新官方规格，不要把某一代数字写成通用结论。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| SIMT 大并行 | 单指令覆盖 32 个数据，吞吐高 | warp 内发散会串行化各分支 |\n| 显式内存层次 | 共享内存可复用数据、减少 HBM 流量 | 容量有限，直接压低占用率 |\n| 高带宽 HBM | 适合流式大数组处理 | 随机或跨步访问按扇区放大传输 |\n| 延迟隐藏 | 多 warp 切换覆盖访存等待 | 需足够占用率，寄存器过量即失效 |\n| 低精度矩阵核心 | 单位功耗算力高 | 数值范围与累加精度需额外管理 |\n\n常见误用：只盯着 SM 数量比较两代硬件；用设备利用率代替带宽与算力分析；把占用率 100% 当作最优，忽略寄存器溢出到本地内存的代价。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 编程模型入口\n[CUDA 基础](course:cuda-basics) 把本课的资源约束映射成 grid、block 与 thread 的索引公式；本课解释硬件为何这样设计，后者解释如何表达。\n\n### 内核优化\n[CUDA 编程](course:cuda-programming) 用 tiling 与共享内存把合并访存和占用率的推导变成实际内核；本课只给账本，不给实现细节。\n\n### 带宽与算力\n[显存带宽](course:memory-bandwidth) 与 [算力与 Roofline 模型](course:flops-and-roofline) 把本课的有效带宽公式扩展为完整的瓶颈判定框架，用于判断一个内核落在屋顶线的哪一段。\n\n### 多卡通信\n[NCCL 集合通信](course:nccl) 的梯度同步也受同一显存层次与互联带宽约束，只是数据路径从 SM 之间扩展到卡与卡之间。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n用资源账本判断内核受哪一项约束限制。\n\n### 步骤\n1. 运行 implementation 脚本，确认三组寄存器数对应的占用率为 1.0、0.5、0.25。\n2. 把 $shared_per_block$ 从 8 KiB 提到 48 KiB，观察共享内存约束是否成为新瓶颈。\n3. 固定元素数，改变 `passes` 计算搬运字节，再用不同耗时反推有效带宽。\n4. 用自己机器上的官方规格替换脚本中的假设参数，重新判断瓶颈类型。\n\n### 预期观察\n提高每线程寄存器数与提高每 block 共享内存都会压低占用率，但触发的是不同约束项；带宽估算值对耗时非常敏感。\n\n### 思考题\n- 为什么占用率 100% 不一定最快？提示：考虑寄存器溢出到本地内存后的额外流量。\n- 为什么 32 个线程的随机地址读取比连续读取慢得多？提示：按 32 字节扇区重新数一遍传输量。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：warp 发散为何降低吞吐\n考察点：SIMT 的锁步执行。\n回答要点：同一 warp 的 32 个 lane 共用指令流，不同分支被串行执行并屏蔽不参与的 lane；应让分支以 warp 为边界对齐或改写为掩码计算。\n\n### 问题二：占用率由哪些资源决定\n考察点：三项约束取最小值。\n回答要点：寄存器总量、共享内存总量与每 SM warp 槽位上限分别给出候选 warp 数，取最小者；提高每线程寄存器或每 block 共享内存都会压低该值。\n\n### 问题三：合并访存与扇区的关系\n考察点：传输粒度与逻辑请求量的差异。\n回答要点：32 个线程连续读 float32 恰好 128 字节即 4 个 32 字节扇区；地址分散会按扇区放大传输字节，有效带宽因此下降。\n\n### 问题四：如何判断内核是算力还是带宽受限\n考察点：把实测时间换算成有效带宽与有效算力。\n回答要点：用搬运字节除以耗时得到带宽、用浮点次数除以耗时得到算力，再与官方规格的数量级比较；同时检查占用率是否低到无法隐藏延迟，三者结合才能定位。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 CUDA 编程指南的硬件模型与内存层次章节，把 SM、warp、共享内存与 L2 的术语对齐；再读 Best Practices Guide 中关于合并访存、占用率与性能测量的建议，重点看它如何把硬件约束转成优化清单；若需要具体代际的寄存器数、共享内存容量与带宽，查对应版本的官方架构与规格资料，并注意型号信息会随时间变化。阅读时把每条建议都对应回本课的三项资源约束之一。"
+        }
+      ],
+      "related_courses": [
+        "cuda-basics",
+        "cuda-programming",
+        "memory-bandwidth",
+        "flops-and-roofline",
+        "nccl"
+      ],
+      "references": [
+        {
+          "title": "CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html",
+          "kind": "docs",
+          "note": "重点读硬件模型、内存层次与计算能力相关的资源参数。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html",
+          "kind": "docs",
+          "note": "重点读合并访存、占用率与性能测量章节。"
+        },
+        {
+          "title": "CUDA Runtime API",
+          "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/index.html",
+          "kind": "docs",
+          "note": "重点查设备属性查询与流同步接口，用于核对本课假设参数。"
+        }
+      ]
+    },
+    {
+      "id": "cuda-basics",
+      "title": "CUDA Basics",
+      "title_zh": "CUDA 基础",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "gpu-architecture"
+      ],
+      "tags": [
+        "CUDA",
+        "kernel",
+        "grid-block",
+        "内存层次"
+      ],
+      "summary": "建立 CUDA 的异构编程模型：host 与 device、kernel 启动、grid/block/thread 索引映射、全局与共享内存、同步与流，能用索引模拟脚本验证边界条件并读懂一个向量加法内核。",
+      "learning_objectives": [
+        "推导一维与二维 grid/block 索引到全局下标的映射公式",
+        "说明 kernel 启动、拷贝与同步的时序及异步执行语义",
+        "区分寄存器、共享内存、L2 与全局内存的作用域和生命周期",
+        "编写可复现脚本验证索引映射与边界检查的正确性"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\nCUDA 把程序分成 host 侧（CPU 上运行的 C++/Python 控制逻辑）与 device 侧（在 GPU 上由大量线程并行执行的 kernel）。一次 kernel 启动指定 grid 与 block 两个层级的维度，线程用内置变量 `threadIdx`、`blockIdx`、`blockDim`、`gridDim` 定位自己负责的数据。一个具体数字：长度 1024 的向量，若每 block 256 线程，则 grid 为 4 个 block，全局下标由 `blockIdx.x * 256 + threadIdx.x` 得到，覆盖 0 到 1023 且不重叠。\n\n### 边界\n本课讲编程模型与执行语义，硬件为何这样设计属于 [GPU 架构](course:gpu-architecture)，内核性能优化属于 [CUDA 编程](course:cuda-programming)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\nCPU 少量强核无法提供大模型所需的大规模数据并行，必须显式把计算与数据搬到设备。但异构执行带来三类新成本：数据要经过主机与设备之间的互联、kernel 启动有固定开销、host 与 device 默认异步因而需要显式同步。\n\n### 失败模式\n- 忘记边界检查：当数据长度不是 block 的整数倍，最后一个 block 的尾部线程会越界写内存，产生静默错误结果。\n- 每次算子都做一次主机到设备拷贝，PCIe 往返时间远大于 kernel 计算时间，吞吐被拷贝 dominate。\n- 在 block 内用共享内存做数据交换却漏掉 `__syncthreads()`，线程读到别的线程尚未写入的旧值。\n- 把 kernel 返回等同于计算完成，随后在 host 侧立即读取结果或未同步就计时，得到错误耗时。\n- grid 过小导致 SM 未填满，看起来像设备算力不足，实为并行度不足。\n\n这些都不是语法错误，而是执行模型理解不到位。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 索引映射\n一维情形下线程负责的全局下标为\n\n```math\ngid = blockIdx.x \\times  blockDim.x + threadIdx.x\n```\n\n其中 `blockIdx.x` 是 block 在 grid 中的编号，`blockDim.x` 是每 block 线程数，`threadIdx.x` 是线程在 block 内的编号。二维扩展为行 $gid_y = blockIdx.y \\times blockDim.y + threadIdx.y$、列 $gid_x = blockIdx.x \\times blockDim.x + threadIdx.x$，再线性化为 $gid_y \\times width + gid_x$。数值例子：向量长 1000、block=256 时 grid=ceil(1000/256)=4，第 3 个 block 的第 200 个线程得到 gid=3×256+200=968，合法；第 4 个 block 的前 232 个线程 gid 达 1000 以上，必须用 `if (gid < n)` 挡住。\n\n### 内存层次与作用域\n寄存器每线程私有，生命周期为线程；共享内存在 block 内可见、由程序员分配、生命周期为 block；L1/L2 是硬件管理的缓存，L2 全卡共享；全局内存对所有线程与 kernel 可见，容量最大但延迟最高；常量与纹理内存适合只读广播式访问。\n\n### 同步与流\n`__syncthreads()` 是 block 内屏障，要求 block 内所有可达线程都到达才继续；跨 block 没有直接同步手段，只能靠 kernel 边界。kernel 启动被放入 stream 队列，host 提交后立即返回，`cudaDeviceSynchronize()` 或流同步才保证完成；不同 stream 的工作可重叠执行，这是拷贝与计算重叠的基础。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nHost 代码：cudaMalloc / cudaMemcpy(H2D)\n      │  提交 kernel 启动（grid, block, 参数）\n      ▼\ncudaLaunchKernel ──▶ Stream 队列（异步、FIFO）\n      │\n      ▼\nGrid ──▶ Block 0 / Block 1 / ... / Block G-1\n      │        每个 block 分配到 1 个 SM\n      ▼\nWarp 调度（32 线程） ──▶ 寄存器 / 共享内存 / 全局加载\n      │\n      ▼\n结果写回全局内存 ──▶ cudaMemcpy(D2H) ──▶ Host 校验\n      │\n      ▼\ncudaDeviceSynchronize（保证时序完成）\n```\n\n数据流要点：输入先从主机内存复制到设备全局内存，kernel 读全局内存、可选经共享内存交换，再写回设备内存，最后拷回主机。组件职责上，host 负责分配与调度，grid/block 负责并行划分，SM 负责执行；时序上提交、执行、完成是三个不同事件，同步点把它们对齐。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行：向量加法内核\n下面是自包含的 CUDA C++ 示例，含边界检查与错误检查，可用 `nvcc -o add add.cu` 编译。\n\n```cpp\n#include <cstdio>\n#include <cuda_runtime.h>\n\n#define CHECK(call) do { cudaError_t e = (call); \\\n  if (e != cudaSuccess) { printf(\"CUDA error: %s\\n\", cudaGetErrorString(e)); return 1; } \\\n} while (0)\n\n__global__ void vec_add(const float* a, const float* b, float* c, int n) {\n  int gid = blockIdx.x * blockDim.x + threadIdx.x;\n  if (gid < n) c[gid] = a[gid] + b[gid];   // 尾部 block 必须挡越界\n}\n\nint main() {\n  const int n = 1000, block = 256, grid = (n + block - 1) / block;\n  float *a, *b, *c, *da, *db, *dc;\n  a = new float[n]; b = new float[n]; c = new float[n];\n  for (int i = 0; i < n; ++i) { a[i] = 1.0f; b[i] = 2.0f; }\n  CHECK(cudaMalloc(&da, n * sizeof(float)));\n  CHECK(cudaMalloc(&db, n * sizeof(float)));\n  CHECK(cudaMalloc(&dc, n * sizeof(float)));\n  CHECK(cudaMemcpy(da, a, n * sizeof(float), cudaMemcpyHostToDevice));\n  CHECK(cudaMemcpy(db, b, n * sizeof(float), cudaMemcpyHostToDevice));\n  vec_add<<<grid, block>>>(da, db, dc, n);\n  CHECK(cudaDeviceSynchronize());\n  CHECK(cudaMemcpy(c, dc, n * sizeof(float), cudaMemcpyDeviceToHost));\n  printf(\"c[0]=%g c[999]=%g\\n\", c[0], c[999]);  // 预期 3 3\n  cudaFree(da); cudaFree(db); cudaFree(dc);\n  delete[] a; delete[] b; delete[] c;\n  return 0;\n}\n```\n\n预期输出：$c[0]=3 c[999]=3$。注意 grid 用向上取整，且内核内部用 `gid < n` 挡住最后 24 个多余线程；若去掉该判断，第 4 个 block 会写出 `dc` 的分配范围。\n\n### 可复现：无需 GPU 的索引模拟\n下面用标准库复现同一套索引与边界逻辑，可在任意机器验证划分正确性。\n\n```python\ndef launch(n, block=256):\n    grid = (n + block - 1) // block\n    written = []\n    for b in range(grid):\n        for t in range(block):\n            gid = b * block + t\n            if gid < n: written.append(gid)\n    return grid, written\n\ngrid, idx = launch(1000)\nprint('grid =', grid, 'covered =', len(idx), 'unique =', len(set(idx)),\n      'last =', idx[-1])\n```\n\n预期输出：`grid = 4`、`covered = 1000`、`unique = 1000`、`last = 999`。这验证了覆盖完整且无重复；把 $n$ 改为 1024 时 grid 仍为 4，但尾部不再需要屏蔽，说明边界检查是应对非整除的通用做法。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 逐元素算子\n激活、归一化中的逐元素部分最适合一维划分：每线程处理一个或少量元素，关键是让相邻线程访问相邻地址以获得合并访存；数据长度不整除时用网格跨步循环让固定数量的线程覆盖任意长度。\n\n### 归约与共享内存\n求和、最大值等归约需要 block 内协作：先各线程处理一段，写入共享内存，再按树形步长归约，每一步后必须加 `__syncthreads()`。这是 [CUDA 编程](course:cuda-programming) 中 warp shuffle 优化的起点。\n\n### 异步流水线\n把大数组切成块，用两个以上 stream 让第 k 块的拷贝与第 k-1 块的计算重叠，可减少端到端时间；前提是拷贝方向使用页锁定主机内存且不引入隐式同步。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| 显式并行划分 | 可精确控制数据到线程的映射 | 需自行处理边界与尾部 block |\n| 异步 kernel 启动 | host 不必等待，可与拷贝重叠 | 计时与读结果必须显式同步 |\n| 共享内存 | block 内低延迟数据交换 | 容量有限，漏同步会读到旧值 |\n| 多级内存 | 可按访问模式选择层次 | 作用域与生命周期容易混淆 |\n| 细粒度控制 | 能覆盖任意自定义算子 | 样板代码与错误检查负担较重 |\n\n常见误用：用 host 侧 `printf` 直接打印设备指针内容；在 kernel 内做跨 block 同步假设；用单次小 kernel 处理极小数据，启动开销远大于计算。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 硬件依据\n[GPU 架构](course:gpu-architecture) 解释 warp、SM 与扇区，说明本课索引映射为何要追求相邻线程相邻地址；本课给的是编程表达。\n\n### 优化方向\n[CUDA 编程](course:cuda-programming) 用 tiling、共享内存与占用率把本课的朴素内核改造成带宽高效的实现，是同一模型的进阶。\n\n### 抽象层次\n[Triton 编程](course:triton) 用 tile 级 DSL 自动生成索引与 mask，省掉本课的样板代码，但底层语义仍等价于这套 grid/block 划分。\n\n### 应用实例\n[FlashAttention](course:flash-attention) 是分块与内存层次用到极致的算子案例，可作为学完本课后阅读复杂内核的第一个目标。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n验证索引划分与边界检查，理解异步时序。\n\n### 步骤\n1. 运行索引模拟脚本，确认 grid=4、覆盖 1000 且无重复。\n2. 把 $n$ 改为 1001、1024、1，观察 grid 与需屏蔽线程数的变化。\n3. 若装有 `nvcc`，编译向量加法内核并确认 $c[0]=3 c[999]=3$。\n4. 去掉 `gid < n` 判断后重新推理可能写坏的内存范围，不要在有数据的环境实际运行。\n\n### 预期观察\ngrid 恒为 $\\operatorname{ceil}(n / \\mathrm{block})$；只有 n 整除 block 时无需屏蔽；异步启动下移除同步会让计时偏小且结果校验不稳定。\n\n### 思考题\n- 为什么跨 block 不能直接用 `__syncthreads()` 同步？提示：block 可能不同时驻留在 SM 上。\n- 为什么 grid 过小无法通过增大数据量提高吞吐？提示：SM 尚未填满，与带宽无关。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：一维索引公式与边界条件\n考察点：grid/block 到全局下标的映射。\n回答要点：$gid = blockIdx.x \\times blockDim.x + threadIdx.x$，grid 用向上取整；非整除时必须判断 `gid < n`，否则尾部线程越界写。\n\n### 问题二：共享内存为什么需要屏障\n考察点：block 内协作与内存可见性。\n回答要点：共享内存由 block 内线程共享，写入与读取之间需 `__syncthreads()` 保证所有线程完成写入；漏掉会读到旧值，且屏障必须在所有可达路径上都能到达。\n\n### 问题三：kernel 返回后结果是否可读\n考察点：异步执行与 stream 语义。\n回答要点：启动只是入队，host 立即返回；读结果或计时前需设备同步、流同步或依赖同一 stream 的后续操作，否则会读到未完成数据。\n\n### 问题四：如何让拷贝与计算重叠\n考察点：多 stream 与页锁定内存。\n回答要点：把数据分块，在不同 stream 上交错提交拷贝与 kernel，并用页锁定主机内存避免隐式同步；注意同一 stream 内仍保持 FIFO 顺序。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 CUDA 编程指南的编程模型与 kernel 调用语法章节，把 grid、block、内置变量与内存层次对齐；再读 Runtime API 文档中 `cudaMemcpy`、`cudaDeviceSynchronize` 与 stream 相关接口，确认时序语义；然后用 Best Practices Guide 检查合并访存与启动开销的建议；最后把 FlashAttention 论文当作分块与内存层次设计的延伸阅读。读代码时始终追踪一次启动的提交、执行、完成三个事件。"
+        }
+      ],
+      "related_courses": [
+        "gpu-architecture",
+        "cuda-programming",
+        "triton",
+        "flash-attention"
+      ],
+      "references": [
+        {
+          "title": "CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html",
+          "kind": "docs",
+          "note": "重点读编程模型、kernel 调用语法与内存层次章节。"
+        },
+        {
+          "title": "CUDA Runtime API",
+          "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/index.html",
+          "kind": "docs",
+          "note": "重点查内存拷贝、设备同步与 stream 管理接口。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html",
+          "kind": "docs",
+          "note": "重点读合并访存与 kernel 启动开销优化建议。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "重点看分块计算与减少显存读写的设计动机。"
+        }
+      ]
+    },
+    {
+      "id": "cuda-programming",
+      "title": "CUDA Programming",
+      "title_zh": "CUDA 编程",
+      "module_id": "infrastructure",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 50,
+      "prerequisites": [
+        "cuda-basics"
+      ],
+      "tags": [
+        "CUDA",
+        "tiling",
+        "共享内存",
+        "bank conflict"
+      ],
+      "summary": "从朴素 GEMM 内核出发，推导分块、共享内存、bank conflict、warp shuffle 与多 stream 重叠的性能模型，写出可编译的 tiled 内核并用可复现脚本量化不同 tile 的全局访存量与冲突度。",
+      "learning_objectives": [
+        "推导 naive 与 tiled 矩阵乘的全局访存次数差异",
+        "解释共享内存 bank 划分与冲突度的计算方法",
+        "用占用率与寄存器约束分析内核资源账本",
+        "编写可编译的分块内核与可复现的访存量计算脚本"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\nCUDA 编程的核心不是把循环改写成 kernel，而是按内存层次重新组织数据搬运。分块（tiling）把矩阵乘中反复使用的子矩阵读入共享内存，让多个线程复用同一份数据，从而把全局内存流量降低一个与 tile 边长成正比的因子。一个具体数字：M=N=K=1024 的方阵乘，朴素内核对每个输出元素都读 A 的一行与 B 的一列，共约 2×1024³ ≈ 2.1×10⁹ 次 float 读取（约 8.6 GB）；若 tile 边长 32，理论全局读取降到约 1/32，即约 2.7×10⁸ 字节量级。\n\n### 边界\n本课假设已掌握 [CUDA 基础](course:cuda-basics) 的索引、同步与流；硬件资源上限来自 [GPU 架构](course:gpu-architecture)，不在此重复推导其三项约束。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### naive 内核的问题\n朴素 GEMM 中每个线程计算一个输出元素，需要沿 K 维做长度为 K 的循环，每次从全局内存取两个 float。这些取数在相邻线程间高度重复：同一行的 A 被 N 个线程各读一遍，同一列的 B 被 M 个线程各读一遍。算术强度很低，内核几乎必然被显存带宽限制，增加 SM 或提高主频都无济于事。\n\n### 失败模式\n- 分块后仍按非合并方式从全局内存加载 tile，导致 L2 与 HBM 扇区放大，收益被抵消。\n- 共享内存 bank 冲突：同一 warp 的多个线程访问同一 bank 的不同地址，请求被串行化，共享内存带宽骤降。\n- tile 越大共享内存占用越高，可驻留 block 数下降，占用率不足反而无法隐藏延迟。\n- 每次 `__syncthreads()` 都是全 block 屏障，同步次数随 K/tile 线性增长，细粒度分块会让屏障开销占比上升。\n- 把多 stream 的重叠简单理解为时间相加，忽略页锁定内存与隐式同步，实测没有收益。\n\n这些约束互相牵制，必须用统一的性能模型权衡。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 全局访存量推导\n设输出分块边长为 T，K 维按 T 分块。每个 tile 对 (输出块) 需要 K/T 次迭代，每次加载 A 的 T×T 与 B 的 T×T，即 2T² 个元素；输出块共有 (M/T)(N/T) 个，故全局读取元素数为\n\n```math\nG_tiled = (M/T) \\times  (N/T) \\times  (K/T) \\times  2T² = 2MNK / T\n```\n\n其中 $M,N,K$ 是矩阵维度，$T$ 是 tile 边长；朴素版本相当于 $T=1$，即 $G_naive = 2MNK$。于是分块把全局读取降低 T 倍。代入 M=N=K=1024、T=32：$G_tiled = 2\\times 1024^{3}/32 = 67108864$ 个元素，乘 4 字节约 268 MB，与朴素版约 8.6 GB 相比减少 32 倍。这个式子也说明 T 不能无限增大：T²×4×2 字节的共享内存随 T² 增长，T=32 时约 8 KiB 每 block，T=64 时约 32 KiB。\n\n```math\nbank = (addr_bytes / 4) mod 32\n```\n\n共享内存被划分为 32 个 bank，每 bank 宽度 4 字节；`addr_bytes` 是线程访问的字节地址，取模结果落在同一 bank 且地址不同的线程会产生冲突，冲突度等于同一 bank 内不同地址的最大个数，请求被拆成相应次数串行执行。数值例子：按行主序访问 T=32 的 float 矩阵，若 warp 的 32 个线程分别取第 k 行的第 0 个元素，相邻地址间隔 32×4=128 字节，$(128k/4) \\bmod 32 = 0$ 恒成立，32 个线程全落在 bank 0，冲突度 32，共享内存吞吐降为约 1/32；在每行末尾补 1 个 float 使间距变成 33×4=132 字节，$(132k/4) \\bmod 32 = 33k \\bmod 32 = k$，冲突度降为 1。\n\n### 时间模型\n多 stream 下拷贝与计算可重叠，理想情况下\n\n```math\nT_total \\approx  \\operatorname{max}(T_copy, T_compute) + \\text{固定启动开销}\n```\n\n而不是两者相加；若主机内存未页锁定或使用了默认 stream 的隐式同步，退化为相加。这与 [NCCL 集合通信](course:nccl) 中通信与计算重叠的思路一致，只是此处作用在主机与设备之间。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nGrid（输出块坐标）\n      │  每个 block 负责一个 T×T 输出 tile\n      ▼\nBlock ──▶ 全局内存加载 A_tile / B_tile（合并访存）\n      │         │\n      │         ▼\n      │   共享内存（补 padding 避免 bank 冲突）\n      │         │  __syncthreads()\n      ▼         ▼\nWarp ──▶ 寄存器累加 C_tile（K/T 次迭代）\n      │         │  __syncthreads() 后才能覆盖下一 tile\n      ▼\n写回全局内存 C（一次合并写）\n      │\n      ▼\n多 stream：chunk k 的 H2D 拷贝 ‖ chunk k-1 的 kernel\n```\n\n数据流要点：全局内存到共享内存是一次有合并要求的批量搬运，共享内存到寄存器是每线程的重复读取，寄存器累加结果只写回一次。组件职责上，block 管理 tile 与屏障，warp 负责实际的乘加指令，编译器负责寄存器分配；时序上每个 K 迭代至少两次屏障，且覆盖共享内存前必须等所有线程读完，因此屏障次数与 tile 数共同决定同步开销。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可编译：tiled 矩阵乘内核\n下面内核用 $T=16$ 的方阵分块，含边界检查与同步，可用 `nvcc -o gemm gemm.cu` 编译。\n\n```cpp\n#include <cstdio>\n#include <cuda_runtime.h>\n#define T 16\n\n__global__ void matmul(const float* A, const float* B, float* C, int n) {\n  __shared__ float As[T][T], Bs[T][T];\n  int bx = blockIdx.x, by = blockIdx.y;\n  int tx = threadIdx.x, ty = threadIdx.y;\n  int row = by * T + ty, col = bx * T + tx;\n  float acc = 0.0f;\n  for (int k = 0; k < n / T; ++k) {\n    // 每个线程搬一个元素；边界处补 0，避免越界读\n    As[ty][tx] = (row < n && k * T + tx < n) ? A[row * n + k * T + tx] : 0.0f;\n    Bs[ty][tx] = (k * T + ty < n && col < n) ? B[(k * T + ty) * n + col] : 0.0f;\n    __syncthreads();                       // 等 tile 全部就位\n    for (int e = 0; e < T; ++e) acc += As[ty][e] * Bs[e][tx];\n    __syncthreads();                       // 等所有线程读完再覆盖\n  }\n  if (row < n && col < n) C[row * n + col] = acc;\n}\n\nint main() {\n  const int n = 256;                       // 必须是 T 的整数倍\n  size_t sz = n * n * sizeof(float);\n  float *A, *B, *C, *dA, *dB, *dC;\n  A = new float[n*n]; B = new float[n*n]; C = new float[n*n];\n  for (int i = 0; i < n*n; ++i) { A[i] = 1.0f; B[i] = 2.0f; }\n  cudaMalloc(&dA, sz); cudaMalloc(&dB, sz); cudaMalloc(&dC, sz);\n  cudaMemcpy(dA, A, sz, cudaMemcpyHostToDevice);\n  cudaMemcpy(dB, B, sz, cudaMemcpyHostToDevice);\n  dim3 block(T, T), grid(n / T, n / T);\n  matmul<<<grid, block>>>(dA, dB, dC, n);\n  cudaDeviceSynchronize();\n  cudaMemcpy(C, dC, sz, cudaMemcpyDeviceToHost);\n  printf(\"C[0]=%g\\n\", C[0]);   // 预期 512 = n * 1 * 2\n  cudaFree(dA); cudaFree(dB); cudaFree(dC);\n  delete[] A; delete[] B; delete[] C;\n  return 0;\n}\n```\n\n预期输出：$C[0]=512$，因为 $A$ 全 1、$B$ 全 2、沿 K 累加 256 项。两次屏障分别保证 tile 写入完成与读取完成；共享内存每 block 用 2×T²×4 = 2048 字节，T=16 时占用率通常不受共享内存限制。\n\n### 可复现：访存量与冲突度\n下面脚本只用标准库，量化 tile 与 padding 的效果，可直接在无 GPU 环境核对推导。\n\n```python\ndef global_reads(M, N, K, T, bytes_per_elem=4):\n    return (M // T) * (N // T) * (K // T) * 2 * T * T * bytes_per_elem\n\ndef conflict(stride_elems, warp=32, banks=32):\n    # 32 个线程按固定跨步访问共享内存，统计最拥挤的 bank\n    from collections import Counter\n    c = Counter(((i * stride_elems) % banks) for i in range(warp))\n    return max(c.values())\n\nfor T in (1, 8, 16, 32):\n    print('T=', T, 'reads_MB=', round(global_reads(1024,1024,1024,T)/(1<<20), 1))\nprint('no padding conflict=', conflict(32), 'padded conflict=', conflict(33))\n```\n\n预期输出：T=1 时约 8192.0 MB，T=8 时约 1024.0 MB，T=16 时约 512.0 MB，T=32 时约 256.0 MB；`conflict(32)=32`、`conflict(33)=1`。这组数字同时验证了访存量降低 T 倍与 padding 消除冲突两个结论，且解释了 tile 不能无限增大：共享内存随 T² 增长。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### GEMM 与卷积\n矩阵乘的分块思想可直接迁移到卷积的 im2col 形式：把输入块与卷积核块搬入共享内存后复用。选择 T 时先用实现中的脚本扫描候选值，再结合占用率账本排除共享内存瓶颈，最后以实测带宽为准。\n\n### 归约的 warp shuffle\nblock 内归约可先用共享内存做段内归约，再用 `__shfl_down_sync` 在 warp 内直接交换寄存器值，省掉最后几次屏障与共享内存读写；但跨 warp 仍需要共享内存，不能只靠 shuffle 完成整个 block 归约。\n\n### 多 stream 重叠\n把大张量切成若干 chunk，用两个以上 stream 交错提交 `cudaMemcpyAsync` 与 kernel，使 $\\operatorname{max}(T_copy, T_compute)$ 取代相加；主机缓冲区必须页锁定，否则运行时可能回退为同步拷贝，重叠失效。\n\n### 累加精度与内核融合\n分块内核中累加器通常保存在寄存器里，用 fp32 累加低精度输入可避免误差随 $K/T$ 次迭代累积；若把累加也降为低精度，长 K 维循环下的舍入误差会明显增长。融合多个逐元素算子时，中间值留在寄存器而不写回全局内存，减少的正是本课账本里的搬运趟数：把三次独立 kernel 合成一次，可把读写趟数从 3 降到 1，但会提高单内核寄存器用量并可能压低占用率，因此仍需用实测带宽与占用率共同确认收益，而不能只看公式上的趟数。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| 分块复用 | 全局读取降低 T 倍 | 共享内存按 T² 增长，压低占用率 |\n| padding | 冲突度从 32 降到 1 | 每多行浪费少量共享内存 |\n| 屏障同步 | 保证 tile 读写顺序 | 每次迭代两次屏障，细块开销占比高 |\n| warp shuffle | 免去部分共享内存与屏障 | 只在同一 warp 内有效 |\n| 多 stream | 拷贝与计算时间取 max | 需页锁定内存，隐式同步会破坏重叠 |\n\n常见误用：只增大 T 而不看占用率；把 padding 当作通用优化而不检查实际跨步；用默认 stream 期待重叠；未同步就测量 kernel 耗时。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 基础语法\n[CUDA 基础](course:cuda-basics) 提供索引、同步与流语义，本课的分块内核是这些语义的组合；缺了屏障理解会直接写错 tile 覆盖。\n\n### 更高抽象\n[Triton 编程](course:triton) 把 tiling、mask 与部分调度交给编译器，可用更少代码实现相近的复用思路；本课说明编译器替你做了哪些决定。\n\n### 极致案例\n[FlashAttention](course:flash-attention) 把分块与 IO 感知推到注意力算子，其访存量推导与本课的 $2MNK/T$ 是同一类账本。\n\n### 资源与带宽\n[GPU 架构](course:gpu-architecture) 的三项占用率约束与 [显存带宽](course:memory-bandwidth) 的流量分析，分别解释本课 tile 上限与实测收益的来源，合起来才能判断内核落在哪个屋顶线段。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n用可复现脚本验证分块收益，并理解冲突与占用率的权衡。\n\n### 步骤\n1. 运行访存量脚本，确认 T=1/8/16/32 的 MB 数与 `conflict` 输出。\n2. 把 T 改为 64，计算共享内存每 block 用量，判断占用率是否成为新瓶颈。\n3. 修改 `conflict` 的跨步为 34、36，找出哪些跨步仍会聚集到少数 bank。\n4. 若装有 `nvcc`，编译 tiled 内核并确认 $C[0]=512$；再去掉第二次屏障，推理可能出现的读写竞争。\n\n### 预期观察\n访存量按 1/T 下降但共享内存按 T² 上升；冲突度对跨步与 32 的公因数极其敏感；去掉屏障会让部分线程在别的线程读完前覆盖 tile。\n\n### 思考题\n- 为什么 T 增大到一定程度后吞吐不再提升？提示：把共享内存用量代入占用率三项约束。\n- 为什么 $\\operatorname{max}(T_copy, T_compute)$ 在默认 stream 上会退化成相加？提示：查找隐式同步规则。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：推导分块 GEMM 的全局访存量\n考察点：算术强度与内存复用。\n回答要点：$2MNK/T$ 对比朴素 $2MNK$，降低 T 倍；代价是每 block 共享内存 $2T^{2}\\times 4$ 字节随 T² 增长，需与占用率一并权衡。\n\n### 问题二：共享内存 bank 冲突如何产生与消除\n考察点：bank 划分与地址跨步。\n回答要点：`bank = (addr/4) mod 32`，同 bank 不同地址被串行化；按 32 个 float 跨步访问时 32 个线程全落 bank 0，补一个元素使跨步变 33 即可让冲突度降为 1。\n\n### 问题三：为什么每个迭代要两次屏障\n考察点：tile 生命周期与读写竞争。\n回答要点：第一次等所有线程写完 tile 才能读；第二次等所有线程读完才能覆盖下一 tile；漏掉后者会让快线程提前覆盖慢线程尚未读取的数据。\n\n### 问题四：如何判断内核该调 tile 还是调占用率\n考察点：带宽受限与并行度受限的区分。\n回答要点：先测有效带宽，若远低于规格且访存量仍大，增大 tile 复用；若带宽接近规格但 occupancy 低，减少寄存器或共享内存以容纳更多 warp；两者都需实测验证，不能只靠公式。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 CUDA 编程指南的共享内存与同步章节，确认 bank 划分、屏障语义与计算能力相关资源；再读 Best Practices Guide 中关于内存吞吐、占用率与执行配置的部分，把本课的访存量推导对应到官方优化清单；然后查 Runtime API 的异步拷贝与页锁定内存接口，理解多 stream 重叠的前提；最后用 FlashAttention 论文学习 IO 感知的分块设计，并用 Triton 论文了解编译器如何自动生成类似的分块与 mask。阅读时把每条建议对应到访存量、冲突度、占用率三个量之一。"
+        }
+      ],
+      "related_courses": [
+        "cuda-basics",
+        "triton",
+        "flash-attention",
+        "gpu-architecture",
+        "memory-bandwidth"
+      ],
+      "references": [
+        {
+          "title": "CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html",
+          "kind": "docs",
+          "note": "重点读共享内存、bank 划分与同步语义章节。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html",
+          "kind": "docs",
+          "note": "重点读内存吞吐、执行配置与占用率优化建议。"
+        },
+        {
+          "title": "CUDA Runtime API",
+          "url": "https://docs.nvidia.com/cuda/cuda-runtime-api/index.html",
+          "kind": "docs",
+          "note": "重点查异步拷贝、页锁定内存与 stream 同步接口。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "重点看按块计算与显存读写量的定量分析。"
+        },
+        {
+          "title": "Triton: an intermediate language and compiler for tiled neural network computations",
+          "url": "https://dl.acm.org/doi/10.1145/3315508.3329973",
+          "kind": "paper",
+          "note": "重点读 tile 级中间表示与编译器自动处理分块的思路。"
+        }
+      ]
+    },
+    {
+      "id": "triton",
+      "title": "Triton",
+      "title_zh": "Triton 编程",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "cuda-programming"
+      ],
+      "tags": [
+        "Triton",
+        "tile DSL",
+        "mask",
+        "编译器"
+      ],
+      "summary": "理解 Triton 如何以 tile 为编程单位，用 mask、program_id 与编译器自动布局替代手写 CUDA 的索引与同步样板；能读懂向量加法内核并用标准库脚本复现 tile 与 mask 语义。",
+      "learning_objectives": [
+        "解释 program_id、arange 与 mask 构成的 tile 级编程模型",
+        "推导 Triton 编译链从 Python DSL 到 PTX 的各阶段职责",
+        "说明 num_warps 与 layout 对执行的影响",
+        "编写可复现脚本模拟 tile 划分与尾部 mask 的行为"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\nTriton 是一种嵌入在 Python 中的领域专用语言与编译器：程序员以 tile（一小块数据）为单位写计算，用 `tl.load` 与 `tl.store` 配合 mask 描述越界，编译器负责把它映射到线程、warp、共享内存与寄存器。一个具体数字：`tl.arange(0, 1024)` 产生长度 1024 的一维索引向量，配合 `tl.program_id(0)` 表示第 pid 个程序实例负责的数据块；若向量总长 4096，则 4 个程序实例恰好覆盖，无需手写 grid 与 block 维度。\n\n### 边界\n本课讲抽象层与编译链，硬件执行模型见 [GPU 架构](course:gpu-architecture)，手写内核的索引与同步见 [CUDA 基础](course:cuda-basics) 与 [CUDA 编程](course:cuda-programming)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 手写内核的负担\n一个高性能 CUDA 内核需要索引推导、边界检查、共享内存分配、屏障同步、bank padding 与执行配置调参；每换一种形状或 dtype 都要重做一遍，且这些样板代码与算法逻辑混在一起，调试困难。研究迭代中大量自定义算子并不需要极致微调，却都要付出同样的工程成本。\n\n### 失败模式\n- 把 tile 当成标量循环写：在 kernel 内部用 Python 风格循环逐元素处理，失去向量化与编译期优化。\n- 忘记 mask：总长不是 BLOCK 的整数倍时尾部越界，读到未分配地址或写出边界。\n- 盲目增大 BLOCK：单个程序实例占用过多寄存器与共享内存，驻留实例数下降，占用率变差。\n- 认为编译期特化没有成本：每个形状、dtype 与 num_warps 组合都会产生一次编译与缓存，首次运行有明显启动延迟。\n- 期待编译器自动消除所有非合并访问：布局由编译器推断，但索引模式仍决定访存是否连续。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### tile 级语义\n一次 kernel 启动产生一组程序实例，第 pid 个实例处理\n\n```math\noffs = pid \\times  BLOCK + tl.arange(0, BLOCK)\n```\n\n其中 `pid` 是 `tl.program_id(0)` 的返回值，`BLOCK` 是编译期常量，`tl.arange` 生成 0 到 BLOCK-1 的索引向量，`offs` 是一个向量而非标量。数值例子：BLOCK=1024、pid=3 时 offs 覆盖 3072 到 4095；`tl.load(ptr + offs, mask=offs < n, other=0)` 在 n=4000 时把后 96 个位置填 0，从而安全地参与后续向量运算。\n\n### 编译链与布局\nPython 前端函数经解析生成 Triton IR，再降级到 LLVM IR、PTX，最终由驱动编译为设备二进制；编译器在中间层决定每个 tile 元素由哪个线程处理（layout）、使用多少 warp、是否需要共享内存转置以及寄存器分配。`num_warps` 只给出提示，实际布局由编译器根据索引表达式推断，因此同一段代码在不同 BLOCK 下可能生成差别很大的访存模式。\n\n### 与 CUDA 的对应关系\n`tl.program_id` 对应 `blockIdx`，`tl.arange` 对应 `threadIdx` 的展开，mask 对应 `if (gid < n)`，共享内存与屏障由编译器在需要时插入。也就是说 Triton 没有改变 [CUDA 编程](course:cuda-programming) 中的复用与冲突原理，只是把这些决定从手写代码移到编译期。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nPython 函数（@triton.jit，tile 级运算）\n      │  捕获 BLOCK / dtype / num_warps 等编译期常量\n      ▼\nTriton 前端 ──▶ Triton IR（张量级 SSA）\n      │  推断 layout、插入 mask 与必要的共享内存\n      ▼\nLLVM IR ──▶ PTX ──▶ 驱动 JIT ──▶ cubin\n      │\n      ▼\nLaunch：grid 个程序实例，每个处理一个 BLOCK\n      │  tl.load(mask) → 向量运算 → tl.store(mask)\n      ▼\n全局内存读写，结果对 host 可见需同步\n```\n\n数据流要点：编译期常量决定二进制，运行时参数只提供指针与长度；每个程序实例从全局内存按 offs 加载一段向量，在寄存器中完成运算，再按同一 mask 写回。组件职责上，前端负责表达 tile 语义，编译器负责映射到线程与内存层次，驱动负责生成设备代码；时序上首次调用包含编译，之后命中缓存只做启动，因此基准测试必须区分编译与执行。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可读可运行：向量加法内核\n下面代码需要 `torch` 与 `triton` 库；若本机没有 GPU，可跳过并用后面的标准库脚本复现语义。\n\n```python\nimport torch\nimport triton\nimport triton.language as tl\n\n@triton.jit\ndef add_kernel(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    mask = offs < n\n    x = tl.load(x_ptr + offs, mask=mask, other=0.0)\n    y = tl.load(y_ptr + offs, mask=mask, other=0.0)\n    tl.store(out_ptr + offs, x + y, mask=mask)\n\ndef add(x, y, BLOCK=1024):\n    out = torch.empty_like(x)\n    grid = (triton.cdiv(x.numel(), BLOCK),)\n    add_kernel[grid](x, y, out, x.numel(), BLOCK=BLOCK, num_warps=4)\n    return out\n\n# 使用与校验示例（需 CUDA 设备；无 GPU 环境可跳过并运行下一节标准库脚本）：\n# x = torch.ones(4000, device='cuda'); y = torch.ones(4000, device='cuda')\n# assert torch.allclose(add(x, y), x + y)\n```\n\n预期结果：对长度 4000 的向量，grid 为 4，最后一个程序实例的 mask 屏蔽 4096 之后的 96 个位置；输出与逐元素加法逐项相等。`BLOCK: tl.constexpr` 表明它是编译期常量，改变它会触发新的编译产物；内核启动要求输入输出张量都在同一 CUDA 设备上，因此校验示例把张量放在 `device='cuda'`。\n\n### 可复现：tile 与 mask 语义\n下面只用标准库模拟程序实例划分与 mask，可在任意机器验证边界逻辑。\n\n```python\ndef tiles(n, BLOCK=1024):\n    grid = (n + BLOCK - 1) // BLOCK\n    out = []\n    for pid in range(grid):\n        offs = [pid * BLOCK + i for i in range(BLOCK)]\n        valid = [o for o in offs if o < n]      # 等价于 mask=offs<n\n        out.append((pid, len(offs), len(valid)))\n    return grid, out\n\ngrid, rows = tiles(4000)\nprint('grid =', grid)\nfor pid, total, valid in rows: print('pid', pid, 'total', total, 'valid', valid)\n```\n\n预期输出：`grid = 4`，前三个 pid 的 `valid` 均为 1024，最后一个为 928（1024 个位置中有 96 个被 mask 屏蔽）。把 BLOCK 改为 512 时 grid 变为 8，尾部有效元素数随之变化；这组数字说明 mask 的作用是把非整除尾部补齐，而不是丢弃数据。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 融合逐元素算子\n把归一化、激活与残差相加写进同一个 kernel，中间结果留在寄存器，避免多次读写全局内存；这是 tile 级 DSL 最直接的收益，配合 [CUDA 编程](course:cuda-programming) 的访存量账本可估算省下的字节数。\n\n### 分块矩阵乘与注意力\n以 `tl.dot` 表达小矩阵乘，编译器负责把 tile 放入共享内存并生成高效指令；自定义注意力算子常在这层实现分块，[FlashAttention](course:flash-attention) 是其设计动机的代表案例。\n\n### 自动调优\n对 BLOCK、num_warps 等编译期常量做网格搜索，以实测耗时选最优；注意每次组合都会带来编译开销，且最优值随形状与硬件变化，\n\n> **研究状态：** 自动调优的收益与可迁移性依赖具体算子与设备，应把它当成实测工具而非固定配方。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| tile 级表达 | 免去索引、屏障与 padding 样板 | 无法直接控制 warp 内指令 |\n| mask | 尾部越界由一行表达 | 掩码不当仍会读写非法地址 |\n| 编译期特化 | 按形状生成专用代码 | 首次编译延迟与缓存膨胀 |\n| 编译器布局 | 自动选择线程映射与共享内存 | 非连续索引仍可能生成低效访存 |\n| 可移植性 | 同一源码适配多代设备 | 极致性能仍需手工内核 |\n\n常见误用：在 `@triton.jit` 函数里写 Python 循环；把 `BLOCK` 当作运行时变量；用首次调用耗时做性能结论；忽略 mask 而依赖输入长度总能整除。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 手写内核\n[CUDA 编程](course:cuda-programming) 的 tiling、bank 冲突与屏障是 Triton 编译器替你做的决定；理解它才能读懂生成的 PTX 与性能异常。\n\n### 基础语义\n[CUDA 基础](course:cuda-basics) 的 grid/block 索引与 `gid < n` 边界检查，正是 `tl.program_id` 与 mask 的底层对应物。\n\n### 分块设计\n[FlashAttention](course:flash-attention) 给出 IO 感知分块的定量动机，Triton 常作为其实现载体；两者是设计与工具的关系。\n\n### 框架集成\n[PyTorch 内部机制](course:pytorch-internals) 说明自定义算子如何接入 dispatcher 与 autograd，Triton 内核通常在这层被包装成可微算子。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n验证 tile 划分与 mask 语义，理解编译期特化。\n\n### 步骤\n1. 运行标准库脚本，确认 grid=4 与最后一个 pid 的 `valid=928`（96 个位置被 mask 屏蔽）。\n2. 把 BLOCK 改为 512 与 2048，记录 grid 与尾部有效元素数。\n3. 把 n 改为 4096，确认所有 pid 的 `valid` 等于 BLOCK，说明整除时 mask 全真。\n4. 若装有 Triton，运行向量加法内核并用逐元素结果校验；改变 BLOCK 观察首次调用的编译延迟。\n\n### 预期观察\ngrid 恒为 `ceil(n/BLOCK)`；只有尾部 pid 的 mask 非全真；改变编译期常量会引入一次额外编译，稳态执行时间才可用于比较。\n\n### 思考题\n- 为什么 `BLOCK` 必须是编译期常量？提示：编译器需要它推断 layout 与寄存器用量。\n- 为什么 mask 用 `other=0` 而不是直接跳过尾部？提示：向量运算要求所有 lane 都有值。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：tl.program_id 与 CUDA 的什么对应\n考察点：抽象层与执行模型的映射。\n回答要点：对应 `blockIdx`，`tl.arange` 展开对应 `threadIdx` 的向量化；每个程序实例处理一个 BLOCK，编译器再把 tile 元素映射到线程。\n\n### 问题二：mask 解决了什么问题\n考察点：非整除尾部的越界保护。\n回答要点：长度非 BLOCK 整数倍时屏蔽多余 lane 的读写，并用 `other` 提供参与向量运算的默认值；等价于手写内核的 `if (gid < n)`。\n\n### 问题三：num_warps 与 BLOCK 如何影响性能\n考察点：编译期常量、布局与占用率。\n回答要点：两者共同决定每实例线程数、寄存器与共享内存用量，进而影响占用率；改变它们会触发重新编译，最优组合需实测。\n\n### 问题四：Triton 何时仍写不过手写 CUDA\n考察点：抽象层的控制力边界。\n回答要点：需要精细控制 warp 内指令、共享内存 padding、双缓冲或特定指令序列时，编译器推断的布局可能不是最优；此时应回到 CUDA 并用性能剖析验证差距。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Triton 官方教程索引中的向量加法与矩阵乘示例，把 `tl.program_id`、`tl.arange`、mask 与 `tl.dot` 的用法串起来；再读 Triton 首页文档了解语言与编译链的定位；然后读 Triton 论文，重点看 tile 级中间表示与编译器如何自动选择布局；最后用 FlashAttention 论文理解分块设计的性能动机。阅读时把每个语言构造对应回 [CUDA 编程](course:cuda-programming) 中的一条手写决定。"
+        }
+      ],
+      "related_courses": [
+        "cuda-programming",
+        "cuda-basics",
+        "flash-attention",
+        "pytorch-internals"
+      ],
+      "references": [
+        {
+          "title": "Tutorials — Triton documentation",
+          "url": "https://triton-lang.org/main/getting-started/tutorials/index.html",
+          "kind": "docs",
+          "note": "重点看向量加法与矩阵乘教程中的 program_id、arange 与 mask。"
+        },
+        {
+          "title": "Welcome to Triton's documentation",
+          "url": "https://triton-lang.org/main/index.html",
+          "kind": "docs",
+          "note": "重点看语言定位与编译链的整体说明。"
+        },
+        {
+          "title": "Triton: an intermediate language and compiler for tiled neural network computations",
+          "url": "https://dl.acm.org/doi/10.1145/3315508.3329973",
+          "kind": "paper",
+          "note": "重点读 tile 级 IR 与编译器自动布局的设计。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "重点看分块减少显存读写的定量动机。"
+        }
+      ]
+    },
+    {
+      "id": "distributed-systems",
+      "title": "Distributed Systems",
+      "title_zh": "分布式系统基础",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [],
+      "tags": [
+        "分布式系统",
+        "一致性",
+        "尾延迟",
+        "quorum"
+      ],
+      "summary": "建立分布式系统的基础心智模型：部分失败、时钟与顺序、复制与 quorum、同步与异步、尾延迟放大；能用可复现脚本量化多副本请求的成功率与落后者效应，并理解这些约束如何传导到 AI 训练集群。",
+      "learning_objectives": [
+        "解释部分失败与故障检测的不确定性",
+        "推导 quorum 读写条件与 Lamport 逻辑时钟的偏序",
+        "用尾延迟放大模型量化多副本请求的完成概率",
+        "编写脚本模拟副本成功率与落后者效应"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\n分布式系统由通过网络协作的多个节点组成，其核心特征是部分失败：某个节点可能宕机、变慢或网络分区，而其他节点仍在正常工作，且无法可靠区分这三种情况。一个具体数字：单机内一次内存访问是纳秒量级，而跨机网络往返通常是微秒到毫秒量级，相差约三个数量级；因此任何需要跨节点协调的操作都必须把网络延迟与失败概率纳入设计。\n\n### 边界\n本课讲通用原理与状态模型，集合通信实现见 [NCCL 集合通信](course:nccl)，训练与推理系统的具体架构分别见 [分布式训练](course:distributed-training) 与 [分布式推理](course:distributed-inference)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n单节点的算力、显存与可靠性都有上限：模型放不下、数据读不完、机器故障会丢失进度。把工作分散到多节点后，还必须回答谁来协调、如何复制状态、失败时如何恢复，以及慢节点会不会拖垮整体。\n\n### 失败模式\n- 落后者效应：同步训练的一次迭代要等最慢的 worker，一台机器抖动会让整个集群停顿。\n- 脑裂：网络分区后两侧都认为对方已死并各自继续写，恢复后出现冲突数据。\n- 重试风暴：超时设置过短引发全体重试，负载被放大，原本轻微的抖动演变成雪崩。\n- 用物理时钟给跨节点事件排序，时钟漂移导致日志因果错乱，故障复盘得出错误结论。\n- 把异步训练当作无代价：确实避免等待，但过期梯度带来的收敛影响需要单独评估。\n\n这些问题无法用\"加机器\"解决，只能靠协议与状态模型。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 顺序与时钟\nLamport 逻辑时钟给每个事件一个计数：进程内事件递增，发送消息时携带计数，接收方把本地计数更新为 `max(local, received) + 1`。它给出的是偏序而非全序：\n\n```math\na \\to  b  \\Rightarrow   L(a) < L(b)\n```\n\n其中 $a \\to b$ 表示事件 a 在因果上先于 b，$L$ 是逻辑时钟；反过来不成立，$L(a) < L(b)$ 不能推出因果。这解释了为什么日志时间戳不足以判断跨节点因果。\n\n### quorum\n设副本数 $N$、一次读需要 $R$ 个副本响应、写需要 $W$ 个副本确认，保证读到最新写入的充分条件是\n\n```math\nR + W > N\n```\n\n其中各项都是副本个数；条件是读写集合必有交集。数值例子：N=5、W=3、R=3 时 3+3=6>5，任意读集合与写集合至少重叠 1 个副本；若 R=2 则 2+3=5 不满足，可能读到没有该写入的副本。\n\n> **研究状态：** 一致性、可用性与分区容忍之间的取舍（CAP/PACELC）描述的是设计权衡而非数学定理，具体系统的一致性级别要看其复制协议与读写配置，不能只凭标签下结论。\n\n### 尾延迟放大\n若一次请求需要 n 个副本全部成功，且各副本成功概率独立同为 $p$，则\n\n```math\nP(\\text{全部成功)}= p^n\n```\n\n其中 $p$ 是单副本在截止时间内完成请求的概率，$n$ 是并行参与的副本数。数值例子：p=0.99、n=64 时 $0.99^{64} \\approx 0.526$，即约一半请求会受至少一个尾部副本拖累；把 p 提到 0.999 后 $0.999^{64} \\approx 0.938$。这个简化模型假设独立，忽略了相关故障与负载放大，但足以说明为什么规模扩大后必须做对冲请求或放宽完成条件。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n客户端请求 ──▶ 协调者（选主 / 租约 / 超时）\n      │  广播或按 quorum 选择副本\n      ├──▶ 副本 A ─┐\n      ├──▶ 副本 B ─┼──▶ 收集 R 或全部响应 ──▶ 判定成功\n      └──▶ 副本 C ─┘        │\n                            │ 落后者超时 → 对冲请求 / 重试\n                            ▼\n                    心跳与故障检测（租约续期）\n                            │\n                            ▼\n                    状态机复制 / 检查点与恢复\n```\n\n数据流要点：请求被复制到多个副本，协调者按 quorum 或全部响应判定完成；心跳与租约负责故障检测，检测本身带超时因而只能给出怀疑而非确定。组件职责上，协调者做决策、副本保存状态、检测器提供失败信号；时序上超时、重试与对冲都可能造成同一操作被执行多次，因此协议需要幂等或去重。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：尾延迟与 quorum\n下面脚本只用标准库，模拟副本完成概率、放大效应与 quorum 条件。\n\n```python\nimport random\n\ndef all_success_prob(p, n):\n    return p ** n\n\ndef tail_amplification(p=0.99, n=64, trials=20000, seed=0):\n    rng = random.Random(seed)\n    slow = 0\n    for _ in range(trials):\n        # 每个副本独立地以概率 p 在截止时间内完成\n        if any(rng.random() > p for _ in range(n)): slow += 1\n    return slow / trials\n\ndef quorum_ok(N, W, R): return W + R > N\n\nfor n in (1, 8, 64):\n    print('n=', n, 'P(all)=', round(all_success_prob(0.99, n), 4))\nprint('sim slow fraction =', round(tail_amplification(), 4))\nprint('quorum 5/3/3 =', quorum_ok(5, 3, 3), 'quorum 5/3/2 =', quorum_ok(5, 3, 2))\n```\n\n预期输出：n=1 时 `0.99`、n=8 时约 `0.9227`、n=64 时约 `0.5256`；模拟的慢请求比例接近 $1 - 0.99^{64} \\approx 0.474$；`quorum 5/3/3 = True`、`quorum 5/3/2 = False`。脚本中的独立同分布假设是对现实的简化，用于展示放大机制，不代表真实集群的故障分布。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 训练作业的协调\n同步数据并行的一次迭代等价于等待全部 worker，正是 $p^{n}$ 模型的典型场景；实践中通过弹性调度、慢节点驱逐或梯度累积放宽等待条件。异步方案避免等待，但要评估过期梯度对收敛的影响，属 [分布式训练](course:distributed-training) 的取舍。\n\n### 检查点与恢复\n状态需要以 quorum 或日志复制的方式持久化；检查点间隔要在恢复开销与写放大之间权衡，并注意故障检测超时与检查点周期的相对大小。\n\n### 服务与通信\n推理服务常用租约与健康检查判定实例可用，`gRPC 服务通信` 提供调用与超时语义；重试必须配合 deadline 传播与幂等设计，否则会形成重试风暴。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 机制 | 优势 | 代价与边界 |\n|---|---|---|\n| 同步等待全部 | 结果确定、实现简单 | 受 $p^{n}$ 尾延迟放大拖累 |\n| quorum 读写 | 不必等全部副本 | 需满足 $R+W>N$，配置不当会读到旧值 |\n| 心跳与租约 | 能及时发现疑似故障 | 只能怀疑，时钟漂移会造成误判 |\n| 对冲请求 | 显著压低尾延迟 | 放大读负载，需可取消与幂等 |\n| 异步复制 | 延迟低、可用性好 | 副本间存在不一致窗口 |\n\n常见误用：把超时当作故障的确定证据；用物理时间戳推断跨节点因果；在全部等待的路径上忽略 $p^{n}$ 效应、只优化单节点延迟。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 通信原语\n[NCCL 集合通信](course:nccl) 把本课的等待与复制问题具体到梯度同步的 ring/tree 算法；本课给的是抽象约束。\n\n### 训练系统\n[分布式训练](course:distributed-training) 的并行策略、气泡与显存账本，是这些原理在训练负载上的具象化。\n\n### 推理系统\n[分布式推理](course:distributed-inference) 面对多阶段流水线与 SLA，尾延迟放大与超时设计比训练更敏感。\n\n### 调用语义\n[gRPC 服务通信](course:grpc) 提供 deadline、状态码与流式调用，是本课超时与重试讨论的工程接口层。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n量化尾延迟放大并验证 quorum 条件。\n\n### 步骤\n1. 运行脚本，确认 $0.99^{64} \\approx 0.5256$ 与模拟慢请求比例接近 0.474。\n2. 把 $p$ 改为 0.999、$n$ 改为 128，观察放大是否仍显著。\n3. 枚举 N=5 下所有 $(W,R)$ 组合，列出满足 $W+R>N$ 的配置。\n4. 把副本完成概率改成相关故障模型（例如一次抖动影响全部副本），对比放大效应的变化。\n\n### 预期观察\n副本数增加会显著压低全部成功概率；相关故障下独立假设失效，对冲请求收益也会变化；quorum 条件只在读写集合必有交集时成立。\n\n### 思考题\n- 为什么 $L(a) < L(b)$ 不能推出因果？提示：逻辑时钟只保证单向蕴含。\n- 为什么缩短超时可能让抖动变雪崩？提示：考虑重试负载放大与幂等性。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：部分失败为什么难处理\n考察点：故障检测的不确定性。\n回答要点：无法区分宕机、变慢与网络分区；心跳超时只能给出怀疑，需租约、仲裁或幂等协议配合，不能把超时当作确定证据。\n\n### 问题二：推导 quorum 条件\n考察点：读写集合交集。\n回答要点：$R + W > N$ 保证任意读集合与写集合重叠，从而读到最新写入；N=5、W=3、R=3 满足，R=2 不满足。\n\n### 问题三：为什么规模扩大后尾延迟变严重\n考察点：$p^{n}$ 放大模型。\n回答要点：等待全部副本时成功率是单副本概率的 n 次方，p=0.99、n=64 时约 0.526；应对手段包括对冲请求、放宽完成条件与减少参与副本数。\n\n### 问题四：Lamport 时钟能解决什么、不能解决什么\n考察点：偏序与因果。\n回答要点：$a \\to b \\Rightarrow L(a) < L(b)$ 保证因果事件的时钟递增，可用于排序日志；反向不成立，无法据此判断并发事件因果，也不能替代物理时钟做超时判定。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Time, Clocks 论文建立因果与逻辑时钟的概念；再读 Raft 论文，看选主、日志复制与租约如何把 quorum 思想变成可实现的协议；然后读 The Tail at Scale，重点看对冲请求与尾延迟放大的工程证据；最后用 Orca 论文观察调度系统如何在真实服务负载下处理落后者与批处理。阅读时把每个协议决定对应回部分失败、顺序、复制与延迟四类约束之一。"
+        }
+      ],
+      "related_courses": [
+        "nccl",
+        "distributed-training",
+        "distributed-inference",
+        "grpc"
+      ],
+      "references": [
+        {
+          "title": "Time, clocks, and the ordering of events in a distributed system",
+          "url": "https://dl.acm.org/doi/10.1145/359545.359563",
+          "kind": "paper",
+          "note": "重点读逻辑时钟与偏序关系的定义。"
+        },
+        {
+          "title": "In Search of an Understandable Consensus Algorithm (Raft)",
+          "url": "https://raft.github.io/raft.pdf",
+          "kind": "paper",
+          "note": "重点读选主、日志复制与多数派提交条件。"
+        },
+        {
+          "title": "The Tail at Scale",
+          "url": "https://research.google/pubs/the-tail-at-scale/",
+          "kind": "engineering",
+          "note": "重点看尾延迟放大与对冲请求的工程证据。"
+        },
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "重点看调度与批量决策如何处理落后者。"
+        }
+      ]
+    },
+    {
+      "id": "nccl",
+      "title": "NCCL",
+      "title_zh": "NCCL 集合通信",
+      "module_id": "infrastructure",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 40,
+      "prerequisites": [
+        "gpu-architecture",
+        "distributed-systems"
+      ],
+      "tags": [
+        "NCCL",
+        "all-reduce",
+        "ring",
+        "集合通信"
+      ],
+      "summary": "深入 GPU 集合通信库 NCCL：推导 ring all-reduce 的通信量与延迟模型，理解 reduce-scatter 与 all-gather 两阶段、通道与拓扑检测、GPUDirect 数据路径，并用可复现脚本模拟环形归约的字节账本。",
+      "learning_objectives": [
+        "推导 ring all-reduce 每卡收发字节与参数服务器方案的差异",
+        "用 α-β 时间模型分析节点数、消息大小与算法选择",
+        "解释 communicator、channel、chunk 与拓扑检测的职责",
+        "编写可复现脚本验证环形归约结果与收发字节量"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\nNCCL 是面向 GPU 的集合通信库，提供 all-reduce、all-gather、reduce-scatter、broadcast、reduce 与点对点收发等原语，让多卡多机之间的数据交换不必经过主机内存中转。数据并行的梯度同步几乎总是它的主要负载。一个具体数字：N 个 GPU 各持有一份大小为 S 的梯度，ring all-reduce 让每卡总共收发约 $2(N-1)S/N$ 字节，N=8 时约为 1.75S，几乎不随 N 增长；而由一个中心节点汇总再广播的方案，中心节点要处理约 $2(N-1)S$ 字节，随 N 线性增长。\n\n### 边界\n本课讲集合通信的算法与性能模型，训练中如何使用它属于 [分布式训练](course:distributed-training)，底层网络旁路机制属于 [RDMA 网络](course:rdma)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n单卡放不下大模型，数据并行又要求每步把各卡梯度求和后同步；若把梯度全部发到参数服务器再取回，中心节点的带宽成为整个集群的上限，机器越多越拥堵。GPU 之间还有 NVLink、PCIe、网卡等多种路径，手写一套兼顾拓扑与重叠的通信代码几乎不可维护。\n\n### 失败模式\n- 跨节点走默认路径而没有启用 GPUDirect，梯度先拷到主机内存再经网卡发送，多出两次拷贝与一次内核态切换。\n- 消息太小时固定启动延迟主导，盲目增加通道数反而引入更多同步开销。\n- 拓扑检测与实际物理连接不符，ring 跨越低速链路，整体带宽被最慢的一段决定。\n- 把集合通信当作同步屏障使用，忽略了它只保证对应 communicator 上的顺序，不同 stream 之间仍需显式同步。\n- 认为梯度归约必然逐位可复现：浮点加法不满足结合律，归约顺序变化会带来低位数差异。\n\n这些问题的根因都是通信量、拓扑与时序三者没有一起考虑。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### ring all-reduce 的两阶段\nring all-reduce 可拆成 reduce-scatter 与 all-gather。设 N 个 rank 构成环，每份数据被切成 N 个 chunk，每 chunk 大小 S/N。\n\n```math\n\\begin{aligned} &reduce-scatter: (N-1) \\text{步，每步传输}S/N\\text{，各}rank \\text{得到}1 \\text{个完全归约的}chunk &all-gather:     (N-1) \\text{步，每步传输}S/N\\text{，把归约后的}chunk \\text{扩散到全部}rank \\end{aligned}\n```\n\n其中 $N$ 是 rank 数，$S$ 是每卡参与归约的总字节数。两阶段共 $2(N-1)$ 步，每步每卡发送 S/N，所以每卡总发送量（也是接收量）为\n\n```math\nV_per_rank = 2(N-1)S / N\n```\n\n数值例子：N=8、S=100 MB 时 $V_per_rank = 2\\times 7\\times 100/8 = 175 MB$，而参数服务器方案中心节点收发约 $2\\times 7\\times 100 = 1400 MB$，相差 8 倍；当 N 增大，ring 的每卡量趋近 2S，中心方案却持续线性增长，这正是 ring 适合大规模的原因。\n\n### α-β 时间模型\n把每步开销拆成固定延迟与按字节传输两部分：\n\n```math\nT \\approx  2(N-1) \\alpha  + 2(N-1) S / (N \\times  BW)\n```\n\n其中 $\\alpha$ 是每步的启动与链路延迟，$\\mathrm{BW}$ 是环上有效每字节带宽的倒数形式（此处按每卡可持续带宽理解），$S$ 与 $N$ 同上。第一项随 N 线性增长，说明 ring 的带宽虽优但延迟随规模变差；第二项随 N 增大略降，说明大消息下带宽利用才是主导。数值例子：取 $\\alpha$ 为几十微秒量级、S=100 MB、N=8，则延迟项为 14α 约几百微秒，传输项约为 175 MB 除以有效带宽，若有效带宽为数百 GB/s 量级则为亚毫秒级；两者量级接近，说明中小消息必须同时优化步数与带宽。\n\n> **时点声明：** $\\alpha$ 与 $\\mathrm{BW}$ 随硬件、互联与驱动版本变化，此处只给模型与数量级，实际数值应通过微基准实测并对齐官方规格。\n\n### 算法与通道\n除 ring 外还有 tree 类算法：tree 把步数降到约 `log N` 级，适合小消息或大规模下压低延迟，但每步传输更大数据块，带宽利用不一定最优；库在运行时按消息大小、节点数与拓扑在候选算法间选择。communicator 保存 rank 映射与拓扑，channel 是并行的数据通道，chunk 决定每次搬运的粒度；多通道可并行利用多条链路，但会分摊每个通道的缓冲与增加同步点。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n训练进程（各 GPU 一份梯度）\n      │  ncclCommInitRank → communicator（rank 映射 + 拓扑）\n      ▼\n拓扑检测：节点内 NVLink / PCIe，节点间 NIC / IB\n      │  选择 ring 或 tree，划分 channel 与 chunk\n      ▼\nreduce-scatter：(N-1) 步环形传递并累加 chunk\n      │  每步 send 到下一跳、recv 自上一跳并做归约\n      ▼\nall-gather：(N-1) 步扩散完全归约的 chunk\n      │\n      ▼\nGPUDirect RDMA：网卡直接读写 GPU 显存（跨节点）\n      │\n      ▼\n结果写入各 rank 的梯度缓冲 ──▶ 同一 stream 上后续优化器步骤\n```\n\n数据流要点：数据始终留在 GPU 显存，节点内走高速互联，节点间经网卡直接 DMA；每一步的发送与接收在同一 stream 上按序提交，因此通信可与反向计算中已完成的梯度分段重叠。组件职责上，communicator 管身份与拓扑、算法层管步数与分块、通道层管并行链路、网络层管实际字节投递；时序上必须区分集合调用的入队与完成，且同一 communicator 上的集合调用有顺序约束。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：环形归约的字节账本\n下面脚本只用标准库，模拟 reduce-scatter 与 all-gather，验证结果等于全局和并统计每卡收发字节。\n\n```python\ndef ring_all_reduce(grads):\n    n = len(grads)                      # rank 数\n    size = len(grads[0])\n    chunk = (size + n - 1) // n\n    # chunk_sum[r][c]：rank r 在第 c 个 chunk 上的局部和\n    chunk_sum = [[sum(g[c*chunk:(c+1)*chunk]) for c in range(n)] for g in grads]\n    sent = [0] * n\n    # reduce-scatter：n-1 步，每步每卡把 chunk (r-step)%n 发给下一跳并累加\n    acc = [row[:] for row in chunk_sum]\n    for step in range(n - 1):\n        for r in range(n):\n            c = (r - step) % n\n            acc[(r + 1) % n][c] += acc[r][c]\n            sent[r] += chunk            # 每步每卡发送一个 chunk 的元素数\n    # 归约完成后，rank r 拥有完全归约的 chunk (r+1)%n\n    final = {r: (r + 1) % n for r in range(n)}\n    have = {r: {final[r]: acc[r][final[r]]} for r in range(n)}\n    # all-gather：n-1 步，每步每卡把刚持有的归约 chunk 转发给下一跳\n    frontier = dict(final)\n    for step in range(n - 1):\n        nxt_frontier = {}\n        for r in range(n):\n            c, nxt = frontier[r], (r + 1) % n\n            have[nxt][c] = have[r][c]\n            nxt_frontier[nxt] = c\n            sent[r] += chunk\n        frontier = nxt_frontier\n    # 校验：每卡拥有全部 n 个 chunk，且总和等于全局和\n    total = sum(sum(g) for g in grads)\n    ok = (all(len(have[r]) == n for r in range(n)) and\n          all(abs(sum(have[r].values()) - total) < 1e-9 for r in range(n)))\n    return sent, ok\n\ngrads = [[1.0] * 8 for _ in range(4)]   # 4 rank，每 rank 8 个元素\nsent, ok = ring_all_reduce(grads)\nprint('sent elems per rank =', sent)\nprint('theory =', 2 * (len(grads) - 1) * len(grads[0]) // len(grads), 'all_reduced =', ok)\n```\n\n预期输出：`sent elems per rank = [12, 12, 12, 12]`、`theory = 12 all_reduced = True`。因为 N=4、S=8 个元素时 $2(N-1)S/N = 2\\times 3\\times 8/4 = 12$。脚本按块求和模拟两阶段的块归属与收发计数，并校验每卡最终持有的块之和等于全局和；真实库还需要处理非整除 chunk 与浮点累加顺序的逐位差异。注意：代码中每步发送的 `sent` 按补齐后的 `chunk = ceil(S/N)` 计数，而 `theory` 按实际元素数 $S$ 计算，二者仅在 $S$ 能被 $N$ 整除时严格相等；当 $S$ 不被 $N$ 整除时，`sent` 统计的是补齐后的块大小，会大于理论式。\n\n### 可编译骨架：NCCL all-reduce 调用\n下面是最小调用序列，需安装 NCCL 与 CUDA 工具链，用 `mpirun -np 4 ./a.out` 之类的多进程启动器运行。\n\n```cpp\n#include <nccl.h>\n#include <cuda_runtime.h>\n#include <cstdio>\n#include <cstdlib>                               // atoi\n\nint main(int argc, char** argv) {\n  int rank = atoi(argv[1]), nRanks = atoi(argv[2]);\n  ncclUniqueId id;\n  if (rank == 0) ncclGetUniqueId(&id);           // 仅 rank 0 生成 id\n  // 工程说明（必需）：非 0 rank 的 id 尚未初始化，直接调用 InitRank 会挂起。\n  // 运行前必须把 id 从 rank 0 分发给所有 rank，例如：\n  //   MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD);  // 需 #include <mpi.h>\n  // 或写入共享文件后由各 rank 读取；本骨架省略这段分发代码。\n  ncclComm_t comm;\n  ncclCommInitRank(&comm, nRanks, id, rank);\n  const size_t n = 1 << 20;                       // 每卡 1M 个 float\n  float *d;\n  cudaMalloc(&d, n * sizeof(float));\n  cudaStream_t s; cudaStreamCreate(&s);\n  ncclAllReduce(d, d, n, ncclFloat, ncclSum, comm, s);\n  cudaStreamSynchronize(s);                       // 等待集合完成\n  printf(\"rank %d done\\n\", rank);\n  cudaFree(d); cudaStreamDestroy(s); ncclCommDestroy(comm);\n  return 0;\n}\n```\n\n预期结果：每个 rank 打印 `rank k done`，且 $d$ 中的内容为所有 rank 对应位置之和。注意集合调用是相对 stream 异步的，`cudaStreamSynchronize` 才保证可读；省略它而直接读数据会拿到未完成结果。该骨架省略了 unique id 的分发步骤，实际运行前必须按注释用 MPI 广播或共享文件把 rank 0 的 id 分发给所有 rank，否则非 0 rank 会因 id 未初始化而挂起。\n\n### 可复现：微基准观察\n在装有 NCCL 的机器上可用 `nccl-tests` 的 `all_reduce_perf` 测量不同消息大小下的总线带宽，把实测曲线与本课的 $\\alpha -\\beta$ 模型对照：小消息段应接近延迟主导，大消息段应接近带宽主导。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### DDP 梯度同步\n数据并行反向传播时，各 rank 的梯度按 bucket 分组，bucket 就绪即发起一次 all-reduce，使通信与尚未完成的反向计算重叠。bucket 大小决定消息粒度：太小则延迟项主导，太大则重叠机会变少，这是 [分布式训练](course:distributed-training) 中的关键调参。\n\n### 张量并行的通信\n张量并行在层内切分矩阵，每层前向与反向都需要若干次 all-reduce，消息虽小但次数极多，通常只在节点内高速互联上使用；跨节点使用会把 $\\alpha$ 项放大成主要瓶颈。\n\n### 多机拓扑与环境变量\n跨节点路径依赖网卡与交换机拓扑，运行时会检测可用链路并选择是否走 GPUDirect RDMA。\n\n> **工程状态：** 具体环境变量名称、拓扑文件与调优开关随 NCCL 版本变化，应以对应版本官方用户指南为准，不要照搬旧配置。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| ring all-reduce | 每卡收发量趋于 2S，带宽最优 | 步数随 N 线性增长，延迟项大 |\n| tree 类算法 | 步数约 log N，小消息延迟低 | 每步数据块大，带宽利用未必最优 |\n| 多 channel | 并行利用多条链路 | 分摊缓冲、增加同步点 |\n| GPUDirect RDMA | 免去主机内存中转与拷贝 | 依赖网卡、驱动与拓扑支持 |\n| 拓扑自动检测 | 屏蔽硬件差异 | 检测错误会让最慢链路决定整体 |\n\n常见误用：在小消息场景盲目增大 N 或通道数；跨节点使用高频 all-reduce；把不同 stream 上的集合调用默认当成有序；期待浮点归约逐位可复现。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 网络旁路\n[RDMA 网络](course:rdma) 解释集合通信跨节点时如何绕过内核与主机内存，是本课 GPUDirect 路径的下层机制。\n\n### 训练集成\n[分布式训练](course:distributed-training) 把本课的集合原语放进 DDP、张量并行与流水线并行的整体设计，决定何时通信、通信多大。\n\n### 硬件约束\n[GPU 架构](course:gpu-architecture) 的显存层次与互联带宽给出 $\\mathrm{BW}$ 的物理上限；[分布式系统基础](course:distributed-systems) 的部分失败与同步模型解释为什么同一 communicator 上的集合调用需要顺序约束。\n\n### 并行策略\n[张量并行](course:tensor-parallelism) 是 all-reduce 高频使用者，其通信量与层数、切分度直接相关，可与本课的 α-β 模型结合估算开销。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n验证环形归约的通信量公式，并理解延迟与带宽两段。\n\n### 步骤\n1. 运行字节账本脚本，确认 `sent elems per rank = [12, 12, 12, 12]` 与 `theory = 12`。\n2. 把 rank 数改为 2、8，把元素数改为 1024，核对 $2(N-1)S/N$。\n3. 用 $\\alpha -\\beta$ 模型分别计算 N=8 与 N=64、S=1 MB 与 S=100 MB 的两项占比，判断各自瓶颈。\n4. 若装有 `nccl-tests`，运行 `all_reduce_perf` 观察小消息与大消息段的带宽曲线。\n\n### 预期观察\n小消息下延迟项占主导且随 N 线性增长；大消息下带宽项占主导且每卡量趋于 2S；实测曲线应呈现两段不同的斜率。\n\n### 思考题\n- 为什么 ring 带宽最优却在大规模小消息上吃亏？提示：对比 $2(N-1)\\alpha$ 与树形约 `log N` 步。\n- 为什么跨节点张量并行通常不划算？提示：把每层 all-reduce 次数乘上 $\\alpha$。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：推导 ring all-reduce 的每卡通信量\n考察点：两阶段分块与步数。\n回答要点：reduce-scatter 与 all-gather 各 N-1 步，每步每卡发 S/N，共 $2(N-1)S/N$；N 大时趋于 2S，与参数服务器的 $2(N-1)S$ 形成对比。\n\n### 问题二：α-β 模型说明什么\n考察点：延迟项与带宽项的规模差异。\n回答要点：$2(N-1)\\alpha$ 随 N 线性增长，$2(N-1)S/(N\\cdot \\mathrm{BW})$ 随 S 增长；小消息与大规模应优先选树形算法，大消息适合 ring，实际数值需实测。\n\n### 问题三：GPUDirect RDMA 省掉了什么\n考察点：跨节点数据路径。\n回答要点：免去 GPU 显存到主机内存、主机内存到网卡的拷贝与内核态参与，网卡直接 DMA 读写显存；依赖网卡、驱动与拓扑支持。\n\n### 问题四：为什么浮点归约不保证逐位一致\n考察点：算法与浮点结合律。\n回答要点：加法不满足结合律，ring、tree 与不同通道划分会改变累加顺序，低位数可能不同；若需要确定性需固定算法与分块并接受相应性能代价。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 NCCL 用户指南的 Collective Operations 章节，把 each 原语的语义与缓冲区要求对齐；再读文档首页中关于 communicator、拓扑与环境变量的说明；然后用 nccl 与 nccl-tests 源码仓库定位实际算法实现与微基准入口；最后读 PyTorch Distributed 论文，看集合通信如何与训练框架的梯度 bucket、重叠调度结合。阅读时把每条配置对应回通信量、步数与数据路径三者之一。"
+        }
+      ],
+      "related_courses": [
+        "rdma",
+        "distributed-training",
+        "gpu-architecture",
+        "distributed-systems",
+        "tensor-parallelism"
+      ],
+      "references": [
+        {
+          "title": "NVIDIA Collective Communication Library (NCCL) Documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/index.html",
+          "kind": "docs",
+          "note": "重点读 communicator、拓扑与环境变量的说明。"
+        },
+        {
+          "title": "Collective Operations — NCCL Documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html",
+          "kind": "docs",
+          "note": "重点看 all-reduce、reduce-scatter、all-gather 的语义与缓冲要求。"
+        },
+        {
+          "title": "NVIDIA/nccl",
+          "url": "https://github.com/NVIDIA/nccl",
+          "kind": "engineering",
+          "note": "重点定位 ring 与 tree 算法实现及拓扑检测代码。"
+        },
+        {
+          "title": "NVIDIA/nccl-tests",
+          "url": "https://github.com/NVIDIA/nccl-tests",
+          "kind": "engineering",
+          "note": "重点看 all_reduce_perf 微基准如何报告总线带宽。"
+        },
+        {
+          "title": "PyTorch Distributed: Experiences on Accelerating Data Parallel Training",
+          "url": "https://arxiv.org/abs/2006.15704",
+          "kind": "paper",
+          "note": "重点读梯度 bucket 与通信计算重叠的设计。"
+        }
+      ]
+    },
+    {
+      "id": "rdma",
+      "title": "RDMA",
+      "title_zh": "RDMA 网络",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 35,
+      "prerequisites": [
+        "nccl"
+      ],
+      "tags": [
+        "RDMA",
+        "verbs",
+        "GPUDirect",
+        "InfiniBand"
+      ],
+      "summary": "理解 RDMA 如何让网卡直接读写远端进程乃至 GPU 显存：verbs 数据路径、内存注册与 QP 状态机、可靠连接与拥塞控制、GPUDirect RDMA，并能用可复现开销模型比较内核旁路与传统 TCP 路径。",
+      "learning_objectives": [
+        "解释 verbs、QP、MR、CQ 与内存注册的职责",
+        "说明 QP 状态机与可靠连接的重传边界",
+        "推导内核旁路省下的拷贝与上下文切换开销",
+        "用可复现脚本比较不同消息大小下的时间占比"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\nRDMA 允许一台机器的网卡在几乎没有远端 CPU 参与的情况下，直接读写另一台机器已注册的内存区域。应用程序通过用户态 verbs 提交工作请求，网卡完成 DMA 与传输，完成后在 CQ 中放置完成项。一个具体数字：传统 TCP 路径一次发送通常涉及用户缓冲区到内核套接字缓冲、内核到网卡的拷贝以及至少两次上下文切换与协议栈处理；RDMA 旁路把这些内核态步骤从关键路径上移除，端到端延迟可落在微秒量级，CPU 占用显著下降。\n\n### 边界\n本课讲网络数据路径与内存注册，集合通信算法属于 [NCCL 集合通信](course:nccl)，训练与集群层面的取舍分别属于 [分布式训练](course:distributed-training) 与 [高性能计算](course:high-performance-computing)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n多机训练的梯度同步要在毫秒级迭代里搬运数十到数百 MB 数据，若每次都走内核协议栈，CPU 会被拷贝与中断占满，且内核态排队带来的尾延迟难以预测。随着节点数增加，[分布式系统基础](course:distributed-systems) 中的放大效应会让最慢的一次传输拖住整个迭代。\n\n### 失败模式\n- 内存注册失败或注册过多：页锁定与地址转换表占资源，注册本身是昂贵操作，频繁注册注销会吞掉旁路收益。\n- QP 连接数随 rank 数平方增长，大规模作业出现连接风暴与网卡缓存压力。\n- RoCE 环境未配置无损网络，丢包触发重传使延迟突然跃升，吞吐剧烈波动。\n- 把 GPU 显存当普通主机内存注册而未启用 GPUDirect，数据仍要绕经主机内存中转。\n- 错误处理缺失：完成项中的错误状态未被消费，故障表现为静默挂起而非明确报错。\n\n这些都源于把 RDMA 当成\"更快的 socket\"而不是另一套数据路径协议。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 数据路径与关键对象\n应用先注册内存区域 MR，得到本地 `lkey` 与远端可用的 `rkey`；再创建 QP 与 CQ，把工作请求写进 QP 的发送队列，网卡按请求直接 DMA 读写 MR，完成后向 CQ 写完成项。QP 状态机按 $RESET \\to INIT \\to RTR \\to RTS$ 迁移：INIT 填端口与访问属性，RTR 填入远端地址与队列信息，RTS 才可发送。\n\n```math\nT_\\text{路径}\\approx  \\alpha  + S / BW + C_copy + C_switch\n```\n\n其中 $\\alpha$ 是协议与链路固定开销，$S$ 是消息字节数，$\\mathrm{BW}$ 是链路有效带宽，$C_copy$ 是各次拷贝耗时之和，$C_switch$ 是上下文切换与协议栈处理开销。内核旁路主要消除 $C_copy$ 与 $C_switch$ 中的大部分项。数值例子：S=4 MB、BW 为数百 Gb/s 量级时传输项约几十微秒量级，此时即使单次拷贝仅几微秒，也会占端到端时间的相当比例；而 S=64 B 的小消息中 $\\alpha$ 完全主导，旁路带来的绝对收益有限，但 CPU 占用仍明显下降。\n\n### 可靠性与拥塞\n可靠连接（RC）由网卡负责按序交付与重传，QP 上未收到确认的请求会重发；因此丢包不表现为应用层异常，而表现为延迟跃升。RoCE 把 RDMA 跑在以太网上，依赖优先级流控与显式拥塞通知一类机制来构造近似无损的网络；这些是工程配置而非协议自带的保证。\n\n> **研究状态：** 不同代际网卡的重传与拥塞控制实现差异较大，具体行为应以对应硬件文档与实测为准。\n\n### GPUDirect RDMA\n把 GPU 显存区域注册为 MR 后，网卡可直接在显存与网络之间 DMA，省去显存到主机内存的一次拷贝；这与 [NCCL 集合通信](course:nccl) 跨节点路径直接相关。前提是驱动、网卡与拓扑均支持，且注册区域在传输期间保持有效。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n应用（用户态 verbs：post_send / poll_cq）\n      │  MR 注册 → lkey/rkey；QP 状态机 RESET→RTS\n      ▼\n本地 HCA 网卡 ──▶ 直接 DMA 读本地 MR（或 GPU 显存）\n      │  组包、可靠连接按序投递\n      ▼\nIB / RoCE 网络（无损与拥塞配置）\n      │\n      ▼\n远端 HCA ──▶ 直接 DMA 写远端 MR（rkey 校验）\n      │\n      ▼\nCQ 完成项 ──▶ 应用轮询得知完成或错误\n      │\n      ▼\nGPUDirect：显存 ↔ 网卡，无主机内存中转\n```\n\n数据流要点：应用只与用户态 verbs 交互，网卡完成地址转换、DMA 与传输；远端 CPU 不参与数据搬运，只通过 CQ 获知完成。组件职责上，MR 负责内存权限与地址转换，QP 负责连接状态与请求顺序，CQ 负责完成通知，网卡负责可靠性；时序上提交、传输、完成是三个事件，应用必须轮询或等待 CQ 才能确认数据可读。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：旁路开销模型\n下面脚本只用标准库，比较内核路径与旁路路径在不同消息大小下的时间构成。\n\n```python\ndef path_time(S, BW_GBs, alpha_us, copies, copy_us, switches, switch_us):\n    # S: 字节；alpha: 固定开销；copies/switches: 该路径上的次数\n    return alpha_us + S / (BW_GBs * 1e9) * 1e6 + copies * copy_us + switches * switch_us\n\ndef copy_cost(S, BW_GBs=50):\n    # 一次主机内存拷贝按内存带宽估算\n    return S / (BW_GBs * 1e9) * 1e6\n\nfor MB in (0.001, 0.1, 4, 64):\n    S = int(MB * (1 << 20)) or 64\n    tcp = path_time(S, 12, 40, 2, copy_cost(S), 2, 3)\n    rdma = path_time(S, 12, 8, 0, 0, 0, 0)\n    print('MB=', MB, 'tcp_us=', round(tcp, 1), 'rdma_us=', round(rdma, 1),\n          'ratio=', round(tcp / rdma, 2))\n```\n\n预期输出：随消息增大，$tcp_us$ 与 $rdma_us$ 都上升但 $\\mathrm{ratio}$ 从接近 5 倍逐渐下降并趋向 1 附近，因为传输项 $S/\\mathrm{BW}$ 最终主导，固定开销与拷贝项占比变小。脚本参数是数量级假设而非任何网卡规格，用于展示 $C_copy$、$C_switch$ 与 $\\alpha$ 的相对作用，正确用法是把它与实测微基准拟合。\n\n### 结构化流程：建立一条 RC 连接\n1. 打开设备、申请保护域，注册 MR 并保存 `lkey` 与 `rkey`。\n2. 创建 CQ 与 QP，按 $RESET \\to INIT$ 填端口、`pkey_index` 与访问权限。\n3. 通过带外通道（例如 [gRPC 服务通信](course:grpc) 或 MPI）交换 QP 号、LID/GID 与 rkey。\n4. 把 QP 迁到 RTR 再迁到 RTS，提交 `post_send` 并轮询 CQ 检查完成状态。\n5. 传输结束后注销 MR、销毁 QP/CQ，确认无在途请求。\n\n这一步序列说明为什么 RDMA 不是简单的 socket 替换：内存权限、连接状态与带外协商都成为应用责任。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### NCCL 跨节点路径\n集合通信在跨节点时优先使用 GPUDirect RDMA，让梯度直接从显存投递；本课的内存注册与 QP 语义解释了 [NCCL 集合通信](course:nccl) 中拓扑检测为何要区分节点内与节点间链路。\n\n### 参数服务器与存储\n大规模训练的参数读写、检查点落盘常借助 RDMA 降低 CPU 占用；需要权衡注册区域大小、连接数与长连接的生命周期，避免注册开销摊到每次小请求上。\n\n### 网络配置\nRoCE 场景要配置优先级流控与拥塞通知以近似无损，MTU、队列深度与重试超时共同决定尾部延迟；\n\n> **工程状态：** 具体命令与默认值随网卡驱动与交换设备变化，应按所用版本官方文档核对，不要用一组固定参数跨集群复用。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| 内核旁路 | 免去多数拷贝与上下文切换 | 应用需自行管理 MR、QP、CQ |\n| GPUDirect | 显存直接 DMA，无主机中转 | 依赖驱动、网卡与拓扑支持 |\n| 可靠连接 | 网卡负责按序与重传 | 丢包表现为延迟跃升而非明确报错 |\n| 内存注册 | 一次注册可复用长连接 | 注册昂贵、页锁定资源有限 |\n| RoCE 无损配置 | 可在以太网上获得低延迟 | 运维复杂，配置不当吞吐剧烈波动 |\n\n常见误用：按短连接频繁注册注销；忽略 CQ 错误完成项；把 QP 数量按 rank 平方增长而不评估；在无损配置缺失的环境里期待稳定低延迟。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 上层算法\n[NCCL 集合通信](course:nccl) 的 ring/tree 算法决定要传什么、传多少，本课的 verbs 与 MR 决定这些字节如何跨节点落地。\n\n### 训练系统\n[分布式训练](course:distributed-training) 的梯度同步与检查点给本课提出了消息大小与时延要求，是网络配置的输入条件。\n\n### 失败模型\n[分布式系统基础](course:distributed-systems) 的部分失败与尾延迟放大解释了为什么丢包重传与连接风暴会拖慢整个迭代，而不只是一台机器。\n\n### 集群视角\n[高性能计算](course:high-performance-computing) 的互联拓扑与并行效率把本课的单条链路开销扩展到整个集群规模。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n理解旁路省掉的成本项，并把模型与实测对照。\n\n### 步骤\n1. 运行开销模型脚本，记录四种消息大小下的 $\\mathrm{ratio}$ 变化趋势。\n2. 把 `copies` 从 2 改为 1，观察中等消息的收益变化。\n3. 把 $BW_GBs$ 改为原来的两倍，判断哪一段由带宽主导。\n4. 若机器有 RDMA 设备，用 `rdma link`、`ibv_devinfo` 一类工具检查设备与端口状态，并对照结构化流程列出本机缺少哪一步。\n\n### 预期观察\n小消息由 $\\alpha$ 主导，拷贝项影响有限；中等消息旁路收益最明显；大消息时两项路径都趋向 $S/\\mathrm{BW}$，比值收敛。\n\n### 思考题\n- 为什么频繁注册注销会吞掉旁路收益？提示：注册涉及页锁定与地址转换表，属一次性昂贵操作。\n- 为什么 RoCE 丢包表现为延迟跃升而不是应用报错？提示：可靠连接由网卡重传，应用层看不到丢包事件。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：RDMA 旁路省掉了什么\n考察点：数据路径上的拷贝与内核参与。\n回答要点：省去用户态到内核态的多数拷贝、上下文切换与协议栈处理，网卡直接 DMA 读写已注册内存；远端 CPU 不参与搬运，但仍需带外协商与 CQ 完成通知。\n\n### 问题二：MR、QP、CQ 各负责什么\n考察点：verbs 关键对象分工。\n回答要点：MR 管内存权限与地址转换并给出 lkey/rkey，QP 管连接状态与请求顺序，CQ 管完成或错误通知；QP 需按 RESET→INIT→RTR→RTS 迁移才能发送。\n\n### 问题三：GPUDirect RDMA 的前提\n考察点：显存作为 DMA 目标。\n回答要点：驱动、网卡与拓扑需支持把 GPU 显存注册为 MR，且传输期内区域保持有效；否则数据仍要绕经主机内存，旁路收益打折。\n\n### 问题四：为什么无损网络配置对 RoCE 关键\n考察点：可靠连接与拥塞行为。\n回答要点：RC 由网卡重传，丢包不报错而表现为延迟跃升与吞吐波动；需优先级流控与拥塞通知一类机制构造近似无损链路，具体配置随硬件版本变化。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 rdma-core 仓库的 README 与 libibverbs 头文件，弄清 verbs、MR、QP、CQ 的对象关系与错误码；再读 NCCL 用户指南首页，查跨节点通信与 GPUDirect 相关的说明；然后读 Collective Operations 章节，理解上层集合原语落在哪些传输路径上；最后回到本课的结构化流程逐项核对自己的集群缺少哪一步。阅读时把每份材料的术语对应回数据路径、连接状态、完成通知三类职责之一。"
+        }
+      ],
+      "related_courses": [
+        "nccl",
+        "distributed-training",
+        "distributed-systems",
+        "high-performance-computing"
+      ],
+      "references": [
+        {
+          "title": "linux-rdma/rdma-core",
+          "url": "https://github.com/linux-rdma/rdma-core",
+          "kind": "engineering",
+          "note": "重点看 libibverbs 的 verbs、MR、QP、CQ 对象与错误码定义。"
+        },
+        {
+          "title": "NVIDIA Collective Communication Library (NCCL) Documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/index.html",
+          "kind": "docs",
+          "note": "重点查跨节点通信与 GPUDirect 相关说明。"
+        },
+        {
+          "title": "Collective Operations — NCCL Documentation",
+          "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html",
+          "kind": "docs",
+          "note": "重点看集合原语对缓冲区与传输路径的要求。"
+        }
+      ]
+    },
+    {
+      "id": "distributed-training",
+      "title": "Distributed Training",
+      "title_zh": "分布式训练",
+      "module_id": "infrastructure",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 45,
+      "prerequisites": [
+        "pytorch-internals",
+        "nccl",
+        "distributed-systems"
+      ],
+      "tags": [
+        "分布式训练",
+        "DDP",
+        "ZeRO",
+        "流水线并行"
+      ],
+      "summary": "建立分布式训练的完整资源账本：DDP、张量并行、流水线并行、ZeRO 分片与 3D 并行，推导显存、通信量与流水线气泡，能用可复现脚本扫描参数并选择并行策略。",
+      "learning_objectives": [
+        "推导 Adam 训练的每卡显存账本与 ZeRO 分片后的变化",
+        "计算 DDP 梯度通信量及计算与通信重叠的时间模型",
+        "推导流水线气泡率与 micro-batch 数的关系",
+        "编写脚本扫描并行度组合并解释数值结果"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\n分布式训练把模型与数据切分到多张卡上协同计算，主要策略有数据并行（DDP）、张量并行、流水线并行，以及把优化器状态等分片保存的 ZeRO 类方法；生产中常组合成 3D 并行。一个具体数字：参数量为 P、使用混合精度 Adam 时，每卡大致需要参数 2P、梯度 2P、优化器状态 8P（fp32 动量、方差与主权重）字节，合计约 12P；P=7×10⁹ 时约 84 GB，还没算激活与临时缓冲，因此单卡通常放不下完整训练状态。\n\n### 边界\n本课讲训练系统的资源与时序账本，梯度同步的算法细节见 [NCCL 集合通信](course:nccl)，框架侧自动微分与钩子机制见 [PyTorch 内部机制](course:pytorch-internals)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n单卡显存与算力都有上限，模型规模与数据量增长远快于单卡能力。切分之后，梯度、激活与参数都要在卡之间搬运，通信与等待可能超过计算本身；不看清账本就调参，常见结果是加卡反而变慢。\n\n### 失败模式\n- OOM 出现在激活而非权重：激活随 batch 与层数线性增长，只盯着 12P 账本会误判。\n- 跨节点使用高频小消息通信，固定延迟项主导，规模越大越慢。\n- 流水线级数多而 micro-batch 数少，气泡占比高，设备大量空闲。\n- 数据并行副本过多导致全局 batch 变大，收敛行为改变，需要重新调学习率与训练步数。\n- 分片后每步引入额外 all-gather，节省的显存被通信时间抵消，得不偿失。\n\n这些问题都要求把显存、通信与时序放在同一张表里衡量。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 显存账本与分片\n设参数量 $P$、数据并行度 $N$，混合精度 Adam 的每卡状态可写成\n\n```math\nM \\approx  2P + 2P + 8P + A = 12P + A\n```\n\n其中三项分别是参数、梯度与优化器状态（按 fp32 保存动量、方差与主权重），$A$ 是激活与临时缓冲。ZeRO 风格的分片把优化器状态、梯度乃至参数按 $N$ 份切分，理想情况下\n\n```math\nM_sharded \\approx  12P / N + A\n```\n\n数值例子：P=7×10⁹、N=8 时状态从约 84 GB 降到约 10.5 GB 每卡，但 $A$ 不随 N 自动下降，仍是 OOM 的常见来源；若采用激活重计算，可用额外前向时间换取 $A$ 下降。\n\n> **研究状态：** 不同分片阶段（只分优化器状态、再分梯度、再分参数）的通信次数与显存收益不同，具体取舍应结合所用框架实现与实测，不宜只按最理想公式判断。\n\n### 通信与重叠\nDDP 每步要对全部梯度做一次归约，按 [NCCL 集合通信](course:nccl) 的 ring 模型，每卡收发量约\n\n```math\nV_comm \\approx  2(N-1)/N \\times  P \\times  g\n```\n\n其中 $g$ 是每参数梯度字节数（混合精度常为 2），$N$ 与 $P$ 同上。若把梯度分桶并在反向过程中逐桶发起，理想时间为\n\n```math\nT_step \\approx  \\operatorname{max}(T_compute, T_comm) + T_unoverlapped\n```\n\n其中 $T_compute$ 是前向加反向计算时间，$T_comm$ 是通信时间，$T_unoverlapped$ 是无法被重叠的尾部通信。数值例子：N=8、P=7×10⁹、g=2 时 $V_comm \\approx 2\\times 7/8\\times 14 GB \\approx 24.5 GB$ 每卡，若有效带宽为数百 GB/s 量级，通信约几十毫秒，与一次迭代计算时间可能同量级，重叠是否充分直接决定加速比。\n\n### 流水线气泡\n设流水线级数 $p$、micro-batch 数 $m$，一个 step 中设备空闲比例近似\n\n```math\nbubble = (p - 1) / (m + p - 1)\n```\n\n其中 $p$ 是把模型按层切成的段数，$m$ 是把一个 batch 细分成的微批数。数值例子：p=4、m=8 时 $bubble = 3/11 \\approx 27.3\\%$；把 m 提到 32 后 $bubble = 3/35 \\approx 8.6\\%$，但微批变小会降低单卡计算效率并增加调度次数。增大 $p$ 会让气泡上升，因为 $p-1$ 同时出现在分子与分母中；这就是 [流水线并行](course:pipeline-parallelism) 的核心权衡。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n全局 batch ──▶ 切分为 m 个 micro-batch\n      │\n      ▼\n3D 并行网格：DP 副本 × PP 段 × TP 组\n      │  节点内 TP：层内切矩阵，逐层 all-reduce（NVLink）\n      │  节点间 PP：按层分段，微批流水推进\n      │  外层 DP / 分片：各副本持有部分或全部状态\n      ▼\n前向：micro-batch 0,1,2,... 依次进入 stage 0\n      │  stage 间传递激活（点对点）\n      ▼\n反向：梯度沿相反方向回传，逐桶 all-reduce\n      │  与尚未完成的反向计算重叠\n      ▼\n优化器步骤：分片状态按需 all-gather → 更新 → 释放\n      │\n      ▼\n检查点：分片保存，故障后按 rank 恢复\n```\n\n数据流要点：激活沿流水线向前、梯度向后，参数与优化器状态按分片策略在需要时收集；不同维度的通信走不同链路，节点内高频小消息、节点间低频大消息。组件职责上，DP 负责样本切分、PP 负责层切分、TP 负责层内矩阵切分、分片策略负责状态所有权；时序上微批填满流水线之前与排空之后存在气泡，反向与梯度归约必须按 bucket 顺序衔接。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：显存、通信与气泡计算器\n下面脚本只用标准库，扫描并行度组合并输出本课三个公式的数值。\n\n```python\ndef memory_gb(P, N, A_gb, sharded=True):\n    state = 12 * P / (N if sharded else 1)\n    return state / (1 << 30) + A_gb\n\ndef comm_gb(P, N, g=2):\n    return 2 * (N - 1) / N * P * g / (1 << 30)\n\ndef bubble(p, m):\n    return (p - 1) / (m + p - 1)\n\nP = 7e9\nfor N in (1, 8, 64):\n    print('N=', N, 'state_GB=', round(memory_gb(P, N, 0), 1),\n          'comm_GB=', round(comm_gb(P, N), 1))\nfor m in (8, 16, 32):\n    print('p=4 m=', m, 'bubble=', round(bubble(4, m), 3))\n```\n\n预期输出：N=1 时状态约 78.2 GB、通信 0；N=8 时约 9.8 GB、通信约 22.8 GB；N=64 时约 1.2 GB、通信约 25.7 GB；p=4 时气泡随 m=8/16/32 分别约 0.273、0.158、0.086。注意通信量随 N 增大趋于 $2Pg$ 上限而不再下降，说明加副本能省显存却不会减少通信，反而增加同步参与方；这正是选择并行策略时的关键张力。\n\n### 可运行骨架：DDP 最小结构\n下面需要 `torch`，用 `torchrun --nproc_per_node=2 train.py` 启动，代码只展示结构。\n\n```python\nimport os, torch, torch.distributed as dist\nfrom torch.nn.parallel import DistributedDataParallel as DDP\n\ndef main():\n    dist.init_process_group('nccl')\n    rank = int(os.environ['LOCAL_RANK'])\n    torch.cuda.set_device(rank)\n    model = torch.nn.Linear(128, 10).cuda()\n    ddp = DDP(model, device_ids=[rank])     # 反向结束插入梯度归约钩子\n    opt = torch.optim.Adam(ddp.parameters(), lr=1e-3)\n    for step in range(10):\n        x = torch.randn(32, 128, device='cuda')\n        loss = ddp(x).pow(2).mean()\n        opt.zero_grad(); loss.backward()   # 逐 bucket all-reduce 与反向重叠\n        opt.step()\n    dist.destroy_process_group()\n\nif __name__ == '__main__': main()\n```\n\n预期结果：两个 rank 各自打印无异常并正常退出，梯度在 `backward()` 中完成同步，各副本权重保持一致。$\\mathrm{DDP}$ 的钩子挂在自动微分引擎上，机制见 [PyTorch 内部机制](course:pytorch-internals)；本段只用于说明结构，具体吞吐取决于模型与硬件。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 并行策略选型\n先用计算器估算 12P/N 与通信量：显存放不下时优先分片或张量并行；通信量过大时减少跨节点并行维度；气泡高时增加 micro-batch 数或减少流水线级数。实际选择还要把全局 batch 对收敛的影响计入。\n\n### 梯度累积与微批\n当单卡无法容纳目标 batch，用梯度累积模拟大 batch；同时 micro-batch 数决定流水线填充效率。二者都改变有效批量，需要配套调整学习率与训练步数。\n\n### 检查点与容错\n分片状态下检查点必须按 rank 保存并在恢复时重新建立分片映射；故障检测与重启策略受 [分布式系统基础](course:distributed-systems) 的部分失败约束，检查点周期要在写放大与恢复代价之间权衡。\n\n### 全局批量与收敛\n数据并行度 $N$、每卡微批大小 $b$ 与梯度累积步数 $a$ 共同决定一次优化器更新看到的样本数 $B = N \\times b \\times a$。增大 N 会抬高 B，若不同步调整学习率与训练步数，收敛行为会改变；这也是为什么加卡即加速只在同一套超参下才成立。实践上常用学习率缩放与预热配合。\n\n> **研究状态：** 大批量训练的可扩展性依赖模型、数据与优化器，具体缩放规则应以对应实验与所用框架文档为准，不宜当作普适定律。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 策略 | 显存收益 | 通信与时序代价 |\n|---|---|---|\n| DDP | 每卡仍需完整 12P 状态 | 每步一次梯度归约，可与反向重叠 |\n| 优化器状态分片 | 状态降到约 12P/N | 更新前后需额外收集与释放 |\n| 张量并行 | 层内参数与激活按切分度下降 | 每层多次小消息归约，宜在节点内 |\n| 流水线并行 | 每卡只持有一部分层 | 气泡 $(p-1)/(m+p-1)$ 与激活传递 |\n| 激活重计算 | 显著降低 $A$ | 额外一次前向时间 |\n\n常见误用：只按 12P 估算显存而忽略激活；跨节点使用张量并行；增加副本数却期待通信量下降；用少量 micro-batch 跑深流水线。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 通信原语\n[NCCL 集合通信](course:nccl) 的 ring 与 α-β 模型给出本课 $V_comm$ 与 $T_comm$ 的算法基础；本课决定何时发起这些通信。\n\n### 失败与同步\n[分布式系统基础](course:distributed-systems) 的部分失败、落后者与检查点恢复，解释了同步训练中一次迭代等待全部 rank 的放大效应。\n\n### 框架钩子\n[PyTorch 内部机制](course:pytorch-internals) 说明 DDP 的梯度归约钩子如何挂在自动微分引擎上，是 `loss.backward()` 能触发通信的原因。\n\n### 流水线细化\n[流水线并行](course:pipeline-parallelism) 展开本课的微批调度与气泡公式，讨论 1F1B 等具体排程方式。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n用三个公式扫描并行度组合，解释数值张力。\n\n### 步骤\n1. 运行计算器，确认 N=1/8/64 的状态与通信量，以及 m=8/16/32 的气泡。\n2. 把 $A_gb$ 设为 20，观察哪一档 N 仍会 OOM（假设单卡容量 80 GB）。\n3. 固定 p=8，扫描 m 从 8 到 64，找出气泡降到 10% 以下所需的 micro-batch 数。\n4. 把 N 从 8 增到 16，判断显存收益与通信增量的相对大小。\n\n### 预期观察\n状态随 1/N 下降，通信量趋于上限而不再下降；气泡随 m 增大下降但边际收益递减；激活项不随 N 改善。\n\n### 思考题\n- 为什么增加数据并行副本不会减少每卡通信量？提示：看 $2(N-1)/N$ 的极限。\n- 为什么 m 很大时气泡下降但单步未必更快？提示：微批变小会降低单卡效率并增加调度次数。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：推导 12P 账本\n考察点：混合精度 Adam 的状态构成。\n回答要点：参数 2P、梯度 2P、优化器状态 8P，合计 12P 加激活 A；分片后状态约 12P/N，但 A 不随 N 下降。\n\n### 问题二：DDP 通信为什么能与反向重叠\n考察点：梯度分桶与钩子时机。\n回答要点：梯度按 bucket 就绪即发起归约，挂在 autograd 引擎的钩子上，与尚未完成的反向计算重叠；理想时间取 $\\operatorname{max}(T_compute, T_comm)$ 加未重叠尾部。\n\n### 问题三：流水线气泡如何下降\n考察点：$(p-1)/(m+p-1)$。\n回答要点：增加 micro-batch 数 m 或减少流水线级数 p；m 增大有边际递减且降低单卡效率，p 增大会同时抬高气泡。\n\n### 问题四：如何为给定模型选择并行策略\n考察点：显存、通信与气泡的联合账本。\n回答要点：先估算 12P/N 与 A 判断显存，再看 V_comm 与链路带宽判断通信，最后用气泡公式检查流水线效率；跨节点优先用 DP 与 PP，把高频小消息的 TP 留在节点内，并用实测验证。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 PyTorch Distributed 论文与 DDP 教程，理解梯度分桶、重叠与进程组的基本形态；再读 ZeRO 论文，重点看三个分片阶段的显存与通信量推导；然后读 Megatron-LM 论文，理解层内张量切分带来的归约次数；最后用 GPipe 论文对照流水线气泡与微批调度。阅读时始终把每篇论文的收益对应回显存、通信量、气泡三个量之一，并用本课计算器复算其示例规模。"
+        }
+      ],
+      "related_courses": [
+        "nccl",
+        "distributed-systems",
+        "pytorch-internals",
+        "pipeline-parallelism"
+      ],
+      "references": [
+        {
+          "title": "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models",
+          "url": "https://arxiv.org/abs/1910.02054",
+          "kind": "paper",
+          "note": "重点读三个分片阶段的显存与通信量推导。"
+        },
+        {
+          "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+          "url": "https://arxiv.org/abs/1909.08053",
+          "kind": "paper",
+          "note": "重点看层内张量切分带来的归约次数。"
+        },
+        {
+          "title": "PyTorch Distributed: Experiences on Accelerating Data Parallel Training",
+          "url": "https://arxiv.org/abs/2006.15704",
+          "kind": "paper",
+          "note": "重点读梯度 bucket 与通信计算重叠设计。"
+        },
+        {
+          "title": "GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism",
+          "url": "https://arxiv.org/abs/1811.06965",
+          "kind": "paper",
+          "note": "重点看微批调度与流水线气泡分析。"
+        },
+        {
+          "title": "Distributed communication package - torch.distributed",
+          "url": "https://pytorch.org/docs/stable/distributed.html",
+          "kind": "docs",
+          "note": "重点查进程组初始化与集合通信接口。"
+        },
+        {
+          "title": "Getting Started with Distributed Data Parallel",
+          "url": "https://pytorch.org/tutorials/intermediate/ddp_tutorial.html",
+          "kind": "docs",
+          "note": "重点看 DDP 最小示例与启动方式。"
+        }
+      ]
+    },
+    {
+      "id": "distributed-inference",
+      "title": "Distributed Inference",
+      "title_zh": "分布式推理",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 40,
+      "prerequisites": [
+        "tensor-parallelism",
+        "pipeline-parallelism",
+        "distributed-systems"
+      ],
+      "tags": [
+        "分布式推理",
+        "张量并行",
+        "PD 分离",
+        "调度"
+      ],
+      "summary": "理解推理为何需要跨卡跨机：权重容量、张量并行与流水线并行的延迟代价、KV cache 分片与预填充解码分离，能用可复现脚本估算不同并行度下的 decode 延迟与吞吐上限。",
+      "learning_objectives": [
+        "推导推理中张量并行的通信延迟项与跨节点代价",
+        "解释 KV cache 分片与预填充解码分离的状态迁移",
+        "用延迟模型比较节点内与跨节点并行度选择",
+        "编写脚本估算不同 TP 度下的 decode 延迟"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\n分布式推理把单次请求的计算切到多张卡甚至多台机器上，常见手段是张量并行（层内切权重）、流水线并行（按层分段）以及预填充与解码分离（把两个阶段放到不同资源池）。一个具体数字：参数量 70×10⁹ 的模型以 bf16 保存权重约需 140 GB 量级（仅权重，不含 KV cache 与激活），单卡通常无法容纳，因此切分不是可选优化而是部署前提；具体模型规模与精度应核对官方资料。\n\n### 边界\n本课讲推理服务侧的资源与延迟账本，并行策略本身见 [张量并行](course:tensor-parallelism) 与 [流水线并行](course:pipeline-parallelism)，训练侧的对应问题见 [分布式训练](course:distributed-training)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n推理的约束与训练不同：既要满足首 token 与逐 token 的延迟目标，又要提高并发吞吐。权重放不下时必须切分，但每次切分都会引入跨卡通信；在线请求的流量还具有突发性，固定并行度会造成资源碎片。\n\n### 失败模式\n- 跨节点张量并行：每层多次 all-reduce 的固定延迟项被放大，decode 阶段逐 token 时延明显上升。\n- 把 prefill 与 decode 混在同一批资源上，长输入请求的预填充计算阻塞了正在解码的请求，尾延迟恶化。\n- KV cache 分片与并行度不一致，迁移时需要重新切分或拷贝，抵消分离带来的收益。\n- 按峰值并发配置并行度，低负载时每请求分摊的通信开销不变但设备空闲，成本上升。\n- 忽视显存碎片：权重与 KV cache 的生命周期不同，静态预留过多会限制并发批大小。\n\n这些都要求按延迟模型与状态迁移成本来选并行度。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 张量并行的延迟项\n张量并行在每层前向需要若干次跨卡归约，设层数 $L$、每层归约次数 $c$、单次集合的固定延迟为 $\\alpha$、单次消息字节为 $S$、有效带宽为 $\\mathrm{BW}$，则一次 decode 的通信近似为\n\n```math\nT_comm \\approx  L \\times  c \\times  (\\alpha  + S / BW)\n```\n\n其中 $L$ 是层数，$c$ 与切分方式及是否融合有关，$\\alpha$ 是启动与链路延迟，$S/\\mathrm{BW}$ 是按字节的传输时间。decode 阶段矩阵向量运算的消息很小，$\\alpha$ 往往主导；因此增大 TP 度虽然减少每卡计算与权重占用，却会把 $\\alpha$ 项乘以更多层与更多次归约。数值例子：L=80、c=2、α 为几十微秒量级时，仅固定延迟项就达 160α 约数毫秒，已与许多服务的逐 token 目标同量级；这一步解释了为什么跨节点 TP 通常不划算。\n\n```math\nT_decode \\approx  T_compute + T_comm\n```\n\n其中 $T_compute$ 是单步矩阵向量计算与访存时间，$T_comm$ 如上。在内存带宽受限的 decode 阶段，把权重切到更多卡可让每卡读得更少，但通信项同步增长，存在最优并行度。\n\n### 预填充解码分离\nprefill 是计算密集、一次处理整个输入；decode 是访存密集、逐 token 迭代。把两者放到不同资源池后，KV cache 需要从 prefill 池迁移到 decode 池，迁移量约为\n\n```math\nV_kv = 2 \\times  L \\times  H_kv \\times  D \\times  seq_len \\times  bytes_per_elem\n```\n\n其中 `2` 对应 K 与 V，$L$ 是层数，$H_kv$ 是每层的 KV 头数，$D$ 是每头维度，$seq_len$ 是已生成上下文长度，$bytes_per_elem$ 是每元素字节数。该式与 [KV 缓存](course:kv-cache) 的账本一致；本课只关注它在池间迁移时成为一次网络传输量。\n\n> **研究状态：** 分离部署是否净收益取决于请求长度分布、迁移带宽与调度策略，属活跃的工程与研究议题，应按自己的流量实测而非当作定论。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n请求 ──▶ 路由 / 批处理调度器\n      │  按长度与 SLA 分类\n      ├──▶ Prefill 池：并行处理整个输入，产出 KV cache\n      │        │  KV 迁移（显存 → 网络 → 显存）\n      │        ▼\n      └──▶ Decode 池：TP 组内逐 token 迭代\n                 │  每层 all-reduce（节点内 NVLink 优先）\n                 ▼\n           输出 token 流 ──▶ 返回客户端\n                 │\n                 ▼\n           调度器按并发调整批大小与并行度\n```\n\n数据流要点：输入先在 prefill 池完成一次并行计算，KV cache 作为状态迁移到 decode 池，之后每个 token 只在 decode 池内迭代并经过层内归约。组件职责上，路由器负责分类与准入，两个资源池负责不同阶段的计算特征，TP 组负责层内切分；时序上 KV 迁移是一次性成本，但会随 seq_len 线性增长，长上下文下可能抵消分离收益。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：decode 延迟与并行度\n下面脚本只用标准库，估算不同 TP 度与链路下的每 token 延迟。\n\n```python\ndef decode_ms(L, c, alpha_us, msg_bytes, bw_GBs, compute_ms, tp):\n    # 权重切分后每卡计算时间近似按 tp 下降，通信项随 tp 略增\n    alpha_ms = alpha_us / 1000\n    transfer_ms = msg_bytes / (bw_GBs * 1e9) * 1e3\n    comm = L * c * (alpha_ms + transfer_ms)\n    return compute_ms / tp + comm\n\nfor tp in (1, 2, 4, 8):\n    print('tp=', tp, 'node_local_ms=', round(decode_ms(80, 2, 5, 4096, 300, 30, tp), 2),\n          'cross_node_ms=', round(decode_ms(80, 2, 40, 4096, 25, 30, tp), 2))\n```\n\n预期输出：节点内链路（α=5 μs、300 GB/s 量级）下增大 tp 会因 `compute_ms/tp` 下降而改善；跨节点链路（α=40 μs、25 GB/s 量级）下通信项迅速主导，tp 增大的收益明显递减并很快饱和。脚本参数是数量级假设，用于展示 $\\alpha$ 与 $\\mathrm{BW}$ 如何改变最优并行度，正确用法是把它与实测 TTFT、TPOT 拟合；这两个指标的定义见 [首 Token 延迟](course:ttft) 与 [每输出 Token 时间](course:tpot) 相关课程。\n\n### 结构化流程：部署一次多卡推理\n1. 估算权重与 KV cache 总量，确定单卡能否容纳，再决定最小 TP 度。\n2. 只在节点内配置 TP；若必须跨节点，优先改用流水线并行减少高频小消息。\n3. 按请求长度分布决定是否分离 prefill 与 decode，并核算 $V_kv$ 迁移成本。\n4. 用 [连续批处理](course:continuous-batching) 调度并发请求，观察 TPOT 与吞吐是否同时满足目标。\n5. 压测不同并发下的显存碎片与尾延迟，再调整静态预留比例。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 大模型服务部署\n权重放不下时先用节点内 TP，跨节点用 PP；目标是让高频 all-reduce 落在高速互联上。并行度选择应结合本课脚本的趋势与实测 SLA，而非按卡数一律拉满。\n\n### 多租户与弹性\n不同租户的长度分布与 SLA 差异大，可用路由把长输入导向 prefill 资源池、把稳定解码留在 decode 池；分离后要监控 KV 迁移带宽，避免网络成为新瓶颈。\n\n### 与训练资源共用\n训练与推理对互联、显存与批大小的要求不同，共用集群时需要隔离与配额；[Kubernetes 与 AI 集群](course:kubernetes) 提供调度与资源声明的层面，本课提供延迟与状态成本的输入。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| 节点内 TP | 降低每卡权重与访存压力 | 每层多次归约，α 项随层数累积 |\n| 跨节点 TP | 理论上可用更多卡 | 固定延迟项放大，通常不划算 |\n| 流水线并行 | 通信频次低，适合跨节点 | 气泡与请求间负载不均 |\n| PD 分离 | 隔离两类计算特征，减少互相干扰 | KV 迁移量随上下文长度线性增长 |\n| 大并发批处理 | 提高吞吐 | 尾延迟与显存碎片风险上升 |\n\n常见误用：按峰值卡数设 TP；把 prefill 与 decode 混跑却期待稳定 TPOT；忽略 KV 迁移成本；用训练侧的吞吐指标评价在线推理。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 并行原语\n[张量并行](course:tensor-parallelism) 与 [流水线并行](course:pipeline-parallelism) 给出本课使用的切分方式与通信次数，本课负责把它们放进在线延迟模型。\n\n### 阶段分离\n[预填充解码分离](course:disaggregated-prefill-decode) 展开 KV 迁移与资源池设计，是本课分离讨论的专门课程。\n\n### 批处理调度\n[连续批处理](course:continuous-batching) 决定并发请求如何组批与迭代，直接影响本课的吞吐与尾延迟权衡。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n用延迟模型找出最优并行度，并核算 KV 迁移量。\n\n### 步骤\n1. 运行脚本，记录节点内与跨节点两列随 tp 的变化趋势。\n2. 把 $\\alpha$ 提高一倍，观察跨节点列是否出现收益反转。\n3. 用 $V_kv$ 公式估算 L=80、H_kv=8、D=128、seq_len=8192、bf16 下的迁移字节数。\n4. 对比相同总卡数下\"节点内 TP=8\"与\"跨节点 PP=2 × TP=4\"两种配置的通信项差异。\n\n### 预期观察\n节点内增大 tp 有收益，跨节点很快饱和；KV 迁移量随 seq_len 线性增长，长上下文下可能成为分离部署的主导成本。\n\n### 思考题\n- 为什么 decode 阶段通信的 $\\alpha$ 项特别关键？提示：消息小、矩阵向量运算，传输项可忽略。\n- 为什么 PD 分离不总是净收益？提示：把 $V_kv$ 与节省的阻塞时间放在同一时间尺度上比较。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：为什么跨节点 TP 通常不划算\n考察点：层数、归约次数与固定延迟。\n回答要点：$L\\times c\\times (\\alpha +S/\\mathrm{BW})$ 中 decode 消息小，α 主导且随层数累积；跨节点 α 高一个数量级，通信项迅速超过并行带来的计算收益。\n\n### 问题二：PD 分离的成本是什么\n考察点：KV cache 状态迁移。\n回答要点：$2\\times L\\times H_kv\\times D\\times seq_len\\times \\mathrm{bytes}$ 的迁移量随上下文长度线性增长，需高速互联与调度配合；收益是隔离两类计算特征、减少长输入对解码的阻塞。\n\n### 问题三：如何为给定模型选并行度\n考察点：容量、延迟与吞吐的联合判断。\n回答要点：先按权重与 KV 容量定最小 TP，再优先节点内 TP、跨节点用 PP，最后用实测 TTFT/TPOT 与吞吐验证，不按卡数一律拉满。\n\n### 问题四：为什么推理不能照搬训练侧的并行策略\n考察点：负载特征与指标差异。\n回答要点：训练是大批量计算密集、可用同步等待；推理 decode 是访存密集、逐 token 且对尾延迟敏感，高频小消息与固定延迟权重完全不同。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 PagedAttention 论文，理解服务系统如何管理 KV cache 与批处理；再读 Orca 论文，看迭代级调度如何缓解落后者与组批冲突；然后读 Megatron-LM 论文，把张量并行的归约次数对应到本课的 $L\\times c$；最后浏览 vLLM 仓库了解这些思想如何落到工程实现。阅读时把每篇材料对应回容量、通信项、状态迁移与调度四类约束之一。"
+        }
+      ],
+      "related_courses": [
+        "tensor-parallelism",
+        "pipeline-parallelism",
+        "disaggregated-prefill-decode",
+        "continuous-batching"
+      ],
+      "references": [
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "重点读 KV cache 管理与服务调度设计。"
+        },
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "重点看迭代级调度与组批策略。"
+        },
+        {
+          "title": "Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism",
+          "url": "https://arxiv.org/abs/1909.08053",
+          "kind": "paper",
+          "note": "重点看层内切分带来的集合通信次数。"
+        },
+        {
+          "title": "vllm-project/vllm",
+          "url": "https://github.com/vllm-project/vllm",
+          "kind": "engineering",
+          "note": "重点看并行与调度相关的工程实现入口。"
+        }
+      ]
+    },
+    {
+      "id": "docker",
+      "title": "Docker",
+      "title_zh": "容器化",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 25,
+      "prerequisites": [
+        "linux-performance"
+      ],
+      "tags": [
+        "Docker",
+        "namespace",
+        "镜像层",
+        "cgroup"
+      ],
+      "summary": "理解容器不是轻量虚拟机而是 namespace、cgroup 与分层文件系统的组合：镜像层与写时复制、设备直通与 GPU 运行时，能用 Dockerfile 与可复现脚本算出分层镜像的实际体积。",
+      "learning_objectives": [
+        "解释 namespace 与 cgroup 各自隔离和限制的对象",
+        "推导镜像分层与写时复制对体积和构建缓存的影响",
+        "说明 GPU 设备直通与容器运行时的关系",
+        "编写 Dockerfile 并用脚本复现分层体积账本"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\n容器是宿主机上的一组受隔离的进程，不是完整的虚拟机：Linux namespace 提供隔离的视图，cgroup 限制资源用量，联合文件系统把镜像层叠加成可写容器层。一个具体数字：多个训练环境若共用同一基础镜像，基础层在磁盘上只存一份；若各自完整复制，一份 2 GiB 的基础环境重复 5 次就是 10 GiB，而分层复用后只增加各自差异层的几十 MiB。\n\n### 边界\n本课讲容器机制与镜像构建，内核语义见 [Linux 系统与性能基础](course:linux-performance)，集群编排见 [Kubernetes 与 AI 集群](course:kubernetes)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\nAI 工程的环境依赖极多：编译器、CUDA 运行时、Python 版本与算子库之间互相约束，在我机器上能跑是常见困境。容器把依赖固化成可复现的镜像，让同一份环境在开发机与集群节点上表现一致，同时用 cgroup 限制每个实验能占的 CPU 与内存。\n\n### 失败模式\n- 把数据集或模型权重打进镜像层，镜像体积膨胀且每次构建都要重新传输，删除文件的层也不会缩小历史层。\n- 以 root 运行并挂载宿主机敏感目录，容器内的进程获得超出预期的权限。\n- 容器内存限额小于页缓存与 pinned 缓冲需求，数据加载退化为反复磁盘 I/O，性能甚至低于裸机。\n- 忘记设备直通参数，容器内看不到 GPU；或宿主驱动与容器内的用户态库版本不匹配。\n- 每个 RUN 指令产生一层，构建缓存失效后重复安装依赖，构建时间成倍上升。\n\n这些问题的共同点是没把镜像层与隔离机制当成有账本的系统。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 隔离与限额\nnamespace 分别隔离进程编号、挂载点、网络栈、用户与 IPC 等视图：pid namespace 让容器内进程从 1 开始编号，mnt namespace 让它看到独立的文件树，net namespace 给独立的网卡与端口空间。cgroup 则负责限额而非隔离视图，`cpu.max` 与 `memory.max` 决定能用多少 CPU 时间与内存。二者组合才有\"看起来独立、用起来受限\"的容器。\n\n### 分层与写时复制\n镜像由只读层叠加而成，容器启动时在最上面加一层可写层；读取时从上层向下查找，写入时把文件从下层复制到可写层再修改，即写时复制。体积账本可写成\n\n```math\n\\text{镜像体积}\\approx  \\sum  \\text{各唯一层大小；运行}N \\text{个容器}\\approx  \\text{镜像体积}+ N \\times  \\text{可写层增量}\n```\n\n其中每层的大小是相对上一层的差异，$N$ 是由同一镜像启动的容器数。数值例子：基础层 2 GiB、依赖层 500 MiB、代码层 20 MiB，则镜像约 2.52 GiB；由它启动 4 个容器各写 100 MiB，磁盘总占用约 2.52 GiB + 400 MiB ≈ 2.91 GiB，而不是 4 倍镜像体积。注意在某一层删除文件并不会让镜像变小，因为下层内容仍在，只是被上层标记遮蔽。\n\n### GPU 直通\n容器要访问 GPU，运行时需把设备节点、驱动库与必要的内核接口映射进容器，并配合 cgroup 的设备白名单；框架看到的仍是普通设备文件，但驱动版本要与宿主内核驱动兼容。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nDockerfile（FROM / RUN / COPY 每条产生一层）\n      │  build：逐层复用构建缓存\n      ▼\n镜像层（只读，内容寻址）──▶ Registry 分发\n      │  叠加 + 可写层（写时复制）\n      ▼\n容器进程：pid / mnt / net / user namespace\n      │  cgroup：cpu.max / memory.max / 设备白名单\n      ▼\nGPU 直通：设备节点 + 宿主驱动库映射\n      │\n      ▼\n训练框架在容器内看到与裸机一致的设备接口\n```\n\n数据流要点：构建时层按顺序生成并缓存，运行时只读层共享、写入落在新层；GPU 相关资源通过设备映射进入容器而非复制进镜像。组件职责上，镜像层管内容分发、namespace 管视图、cgroup 管配额、运行时管设备映射；时序上构建缓存命中与失效决定构建耗时，容器启动后才创建可写层。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行：最小训练环境镜像\n下面是完整 Dockerfile，用 `docker build -t alx-py .` 构建；`python:3.11-slim` 是官方镜像标签，具体版本应核对当前官方镜像仓库。\n\n```text\nFROM python:3.11-slim\nWORKDIR /app\n# 依赖单独成层，源码变动不会让依赖层缓存失效\nCOPY requirements.txt .\nRUN pip install --no-cache-dir -r requirements.txt\nCOPY train.py .\nCMD [\"python\", \"train.py\"]\n```\n\n运行方式：`docker run --rm alx-py` 执行默认命令；若容器需要 GPU，用 `docker run --rm --gpus all alx-py`（需要宿主安装对应容器运行时支持），并在容器内用 `nvidia-smi` 之类的工具确认可见设备。预期结果：`train.py` 正常运行；修改 `train.py` 后重新构建只重建最后一层的 COPY，依赖层命中缓存。\n\n### 可复现：分层体积账本\n下面用标准库模拟层的唯一性与容器可写层增量。\n\n```python\ndef image_size(layers):\n    # layers 是已按内容摘要去重的 {digest: size_MB} 映射\n    return sum(layers.values())\n\ndef disk_usage(base_layers, containers, writable_mb):\n    return image_size(base_layers) + containers * writable_mb\n\n# 层名 → 内容摘要 → 大小；按摘要建字典，两个层名指向同一摘要时只保留一条\nraw = [('base', 'sha256:base', 2048),\n       ('deps', 'sha256:deps', 500),\n       ('code', 'sha256:code', 20)]\nbase_layers = {digest: mb for _, digest, mb in raw}\nnaive_mb = sum(mb for _, _, mb in raw)  # 不去重的朴素总和\nprint('image_MB =', sum(base_layers.values()))\nprint('unique_MB =', image_size(base_layers), 'dup_MB =', naive_mb)\nprint('4 containers MB =', disk_usage(base_layers, 4, 100))\n```\n\n预期输出：$image_MB = 2568$、$unique_MB = 2568$、$dup_MB = 2568$、`4 containers MB = 2968`，其中 $dup_MB$ 是对 `raw` 逐层直接累加的朴素总和，不做去重。把 `writable_mb` 改为 500 可看到可写层随容器数线性增长；若把 `raw` 中 $\\mathrm{base}$ 层的摘要改成与 `deps` 层相同的 `sha256:deps`，按摘要建字典时同一摘要只保留后出现的 `deps` 500 MB，加上 `code` 20 MB，$image_MB$ 与 $unique_MB$ 都降为 520，而 $dup_MB$ 仍为 2568（2048 + 500 + 20）；两者之差 2048 MB 正是被内容寻址复用掉的层体积。脚本用摘要到大小的映射演示账本，不模拟真实的层 diff 算法。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 可复现实验环境\n把依赖清单与代码分层，配合固定标签的基础镜像，让同一实验在不同机器得到相同库版本；镜像标签应固定到可核对的版本，避免使用滚动标签导致不可复现。\n\n### 构建缓存与 CI\n按变化频率排序指令：系统依赖、Python 依赖、代码依次向后，减少缓存失效的重建范围；不要在依赖层之前 COPY 整个源码目录。\n\n### 多版本异构环境隔离\n不同项目需要不同版本的编译器或算子库时，各自镜像互不干扰；GPU 可由运行时按需直通，配合 [Kubernetes 与 AI 集群](course:kubernetes) 的资源声明实现多租户调度。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| 分层复用 | 基础层只存一份，分发快 | 删文件不缩小历史层 |\n| 环境固化 | 可复现、跨机器一致 | 镜像标签滚动会破坏可复现 |\n| namespace + cgroup | 视图隔离且资源可限 | 限额过小造成周期性限流 |\n| GPU 直通 | 接近裸机设备性能 | 宿主驱动与用户态库需兼容 |\n| 构建缓存 | 增量构建快 | 指令顺序不当会频繁失效 |\n\n常见误用：把大数据集打进镜像；以 root 运行并挂载敏感目录；在容器内按宿主机核数设置 worker 数而忽略 `cpu.max`；把删除文件当作瘦身手段。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 内核语义\n[Linux 系统与性能基础](course:linux-performance) 讲 CFS、cgroup v2、页缓存与 NUMA，是容器限额与隔离的内核依据；本课讲它们的用户态封装。\n\n### 集群编排\n[Kubernetes 与 AI 集群](course:kubernetes) 把镜像与设备需求变成可调度的 Pod 与资源声明，是单个容器到集群的延伸。\n\n### 设备侧\n[GPU 架构](course:gpu-architecture) 解释直通之后显存层次与带宽如何决定上限；本课只负责让容器能看见设备。\n\n### 服务通信\n[gRPC 服务通信](course:grpc) 常作为容器内推理服务的接口，与镜像分层无关但共享同一部署边界，需配合端口与网络 namespace 配置。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n理解分层缓存与写时复制的账本。\n\n### 步骤\n1. 运行体积账本脚本，确认 $image_MB = 2568$ 与 `4 containers MB = 2968`。\n2. 修改 `writable_mb` 为 500，观察容器数对磁盘占用的影响。\n3. 若装有 Docker，构建上述 Dockerfile，修改 `train.py` 再构建，记录哪几层命中缓存。\n4. 在镜像中加一层删除某个依赖文件的指令，重新构建并观察镜像体积是否下降。\n\n### 预期观察\n只有代码层被重建；删除文件的层反而增加体积，因为下层内容仍存在；可写层占用随容器数线性增长。\n\n### 思考题\n- 为什么删除文件不能让镜像变小？提示：层是只读叠加，删除只是上层遮蔽。\n- 为什么容器里按宿主机核数开 worker 会变慢？提示：对照 `cpu.max` 与 [Linux 系统与性能基础](course:linux-performance) 的限流语义。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：namespace 与 cgroup 分别解决什么\n考察点：隔离视图与资源限额的分工。\n回答要点：namespace 隔离 pid、mnt、net、user 等视图，cgroup 限制 CPU、内存与设备用量；只有组合起来才既有独立视图又有配额约束。\n\n### 问题二：写时复制如何影响磁盘占用\n考察点：只读层共享与可写层增量。\n回答要点：多个容器共享只读镜像层，写入复制到各自可写层；磁盘占用约等于镜像体积加 N 倍可写层增量，删文件不会缩小历史层。\n\n### 问题三：为什么 Dockerfile 指令顺序影响构建时间\n考察点：层缓存失效范围。\n回答要点：每条指令产生一层并缓存，某层失效会使其后全部重建；应按变化频率把系统依赖、语言依赖、代码依次排序。\n\n### 问题四：容器访问 GPU 需要什么\n考察点：设备映射与驱动兼容。\n回答要点：运行时把设备节点与驱动库映射进容器并放行 cgroup 设备白名单；宿主内核驱动与容器内用户态库版本需兼容，否则可见设备也无法正常使用。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Dockerfile reference 把 FROM、RUN、COPY、CMD 的层语义与缓存规则弄清楚；再读 Docker 入门材料了解镜像构建与运行的基本流程；然后回到 namespaces 手册确认每种 namespace 隔离了什么；最后读 Control Group v2 文档，把 `cpu.max`、`memory.max` 与容器限额参数对应起来。阅读时把每条构建指令对应回一个层，把每个运行参数对应回一种隔离或限额机制。"
+        }
+      ],
+      "related_courses": [
+        "kubernetes",
+        "linux-performance",
+        "gpu-architecture",
+        "grpc"
+      ],
+      "references": [
+        {
+          "title": "Dockerfile reference",
+          "url": "https://docs.docker.com/reference/dockerfile/",
+          "kind": "docs",
+          "note": "重点读各指令的分层语义与构建缓存规则。"
+        },
+        {
+          "title": "Docker Learn",
+          "url": "https://docs.docker.com/get-started/",
+          "kind": "docs",
+          "note": "重点看镜像构建与容器运行的基础流程。"
+        },
+        {
+          "title": "namespaces(7) - Linux manual page",
+          "url": "https://man7.org/linux/man-pages/man7/namespaces.7.html",
+          "kind": "docs",
+          "note": "重点看各类命名空间隔离的对象。"
+        },
+        {
+          "title": "Control Group v2 — The Linux Kernel documentation",
+          "url": "https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html",
+          "kind": "docs",
+          "note": "重点把 cpu.max 与 memory.max 对应到容器限额参数。"
+        }
+      ]
+    },
+    {
+      "id": "kubernetes",
+      "title": "Kubernetes for AI",
+      "title_zh": "Kubernetes 与 AI 集群",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 40,
+      "prerequisites": [
+        "docker"
+      ],
+      "tags": [
+        "Kubernetes",
+        "调度器",
+        "device plugin",
+        "Pod"
+      ],
+      "summary": "理解 Kubernetes 如何把 GPU 集群抽象成声明式 API：控制器调谐循环、调度器 filter/score、device plugin 扩展资源与成组调度，能用清单与脚本复现 GPU 作业的排队与分配。",
+      "learning_objectives": [
+        "解释 Pod、控制器循环与 API server 的职责",
+        "推导调度器过滤与打分对扩展资源的影响",
+        "说明 device plugin 的 ListAndWatch 与 Allocate 流程",
+        "编写作业清单并用脚本模拟成组调度排队"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\nKubernetes 把集群资源抽象成声明式对象：用户提交期望状态，控制器不断把实际状态向它收敛；调度器为每个 Pod 选择节点，device plugin 把 GPU 之类设备报告成扩展资源。一个具体数字：设备插件通常把单卡报告为 `nvidia.com/gpu: 1` 这样的整数扩展资源，不可超卖，因此一个请求 8 卡的作业必须在同一节点上同时凑齐 8 个可用单位才能启动。\n\n### 边界\n本课讲编排层的调度与资源模型，单机隔离机制见 [容器化](course:docker)，训练作业内部的并行策略见 [分布式训练](course:distributed-training)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n多机训练作业需要一次性占用多张卡、多个节点，并保证故障后能重启、恢复检查点；共享集群还要在多个租户之间隔离配额。手工在每台机器上起进程无法处理节点故障、资源碎片与版本漂移。\n\n### 失败模式\n- 作业要求 8 卡但集群中每个节点只剩 2 卡，Pod 逐个被调度却始终凑不齐，形成死锁式饥饿。\n- 只设资源 limit 不设 request，调度器按错误依据放置 Pod，节点上实际资源超卖。\n- Pod 被驱逐或节点重启，训练中断而没有检查点与重启策略，进度丢失。\n- 把 GPU 当成可分数资源请求 `0.5`，与 device plugin 的整数上报模型不符。\n- 通信密集的作业被分散到不同交换机下的节点，跨节点带宽成为瓶颈却无人察觉。\n\n这些问题的根因是声明式期望状态与实际可调度资源之间的落差。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 控制器调谐循环\n控制器不断执行\n\n```math\n\\text{观察实际状态}\\to  \\text{与期望状态求差}\\to  \\text{执行动作}\\to  \\text{再观察}\n```\n\n其中期望状态来自 API server 中保存的对象，实际状态来自节点与工作负载的上报；每一步都是幂等的收敛动作而非一次性命令。这解释了为什么手动删除一个由控制器管理的 Pod 后，它会被重新创建，以及为什么状态变化有可观测的收敛延迟。\n\n### 调度器与扩展资源\n调度器先过滤（filter）掉不满足资源请求、亲和性与污点约束的节点，再对候选节点打分（score）择优选定。扩展资源以整数上报，过滤条件可写为\n\n```math\n\\text{可分配(}nvidia.com/gpu, \\text{节点)}\\ge  Pod \\text{请求量}\n```\n\n其中左侧是 device plugin 在该节点上报的可用设备数，右侧是容器资源请求中的扩展资源数量；该资源只支持整数且通常同时出现在 limits 中。数值例子：某作业需要 8 卡，节点 A 可分配 6、节点 B 可分配 4，单 Pod 无法在任一节点满足，作业进入 Pending；即使集群总空闲 10 卡，因不可跨节点切分单个 Pod，仍然无法启动。\n\n> **工程状态：** 原生调度器不保证成组调度（gang scheduling），多 Pod 作业需要额外调度器或编排约定，具体实现与版本相关，应按所用发行版文档核对。\n\n### device plugin\n插件在节点上通过 ListAndWatch 上报设备列表与健康状态，kubelet 在调度完成后调用 Allocate 获取设备节点、环境变量与挂载信息，再交给容器运行时。它承接了 [容器化](course:docker) 中的设备直通步骤，把它变成可调度的资源。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\nkubectl apply ──▶ API server（保存期望状态）\n      │  控制器 watch 变更 → 求差 → 收敛动作\n      ▼\nScheduler：filter（资源/亲和/污点）→ score → bind\n      │  按 `nvidia.com/gpu` 扩展资源过滤节点\n      ▼\nkubelet（目标节点）──▶ device plugin：ListAndWatch / Allocate\n      │  返回设备节点、库与环境变量\n      ▼\n容器运行时 ──▶ Pod 内容器 ──▶ GPU 设备\n      │  状态上报：Ready / 失败 / 重启\n      ▼\n控制器继续观察，故障时重建或按策略处理\n```\n\n数据流要点：期望状态经 API server 到调度器，设备信息由插件经 kubelet 反向提供，容器启动后的状态再上报回控制面形成闭环。组件职责上，控制器管收敛、调度器管放置、插件管设备发现、kubelet 管本机执行；时序上调度绑定先于 Allocate，故障检测与重建有额外延迟。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行清单：单节点 GPU 作业\n下面是声明式清单，用 `kubectl apply -f job.yaml` 提交；`nvidia.com/gpu` 由设备插件提供。\n\n```text\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: alx-train\nspec:\n  backoffLimit: 2\n  template:\n    spec:\n      restartPolicy: OnFailure\n      containers:\n      - name: trainer\n        image: alx-py:latest\n        command: [\"python\", \"train.py\"]\n        resources:\n          limits:\n            nvidia.com/gpu: 2\n```\n\n预期结果：调度器只在扩展资源可分配数 ≥ 2 的节点上放置该 Pod；Pod 内容器可见 2 张 GPU，`restartPolicy: OnFailure` 与 `backoffLimit` 决定失败后的重试次数。注意扩展资源通常写在 limits 中，且请求值必须为整数；具体字段要求以所用版本的官方文档为准。\n\n### 可复现：成组调度排队\n下面脚本只用标准库，模拟多个节点上的整数 GPU 资源与成组作业的排队行为。\n\n```python\ndef schedule(nodes, job_gpus, pod_gpus):\n    # 简化模型：作业由若干 Pod 组成，全部 Pod 都必须同时有节点可放\n    placed, free = [], nodes[:]\n    for pod in range(job_gpus // pod_gpus):\n        for i, f in enumerate(free):\n            if f >= pod_gpus:\n                free[i] -= pod_gpus\n                placed.append(i)\n                break\n        else:\n            return False, placed, free      # 有 Pod 放不下则回滚视为 Pending\n    return True, placed, free\n\nfor nodes in ([6, 4], [8, 0], [4, 4]):\n    ok, placed, free = schedule(nodes, 8, 2)\n    print('nodes=', nodes, 'scheduled=', ok, 'placed_on=', placed, 'free=', free)\n```\n\n预期输出：`[6,4]` 时 `scheduled=True`，前 3 个 Pod 落在节点 0 用完 6 卡，第 4 个落在节点 1，剩余 `[0,2]`；`[8,0]` 时 `True` 且全部落在节点 0；`[4,4]` 时 `True`，Pod 分布到两个节点（各 2 个）。脚本模拟的是\"逐 Pod 放置\"策略，缺少回滚与成组约束；把 `job_gpus` 改成 10、`nodes` 改成 `[2,2,2,2]` 时仍可能逐个放置成功但通信跨节点，说明资源可行性不等于拓扑合理性。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 训练作业\n多机训练需要成组调度、检查点与重启策略三者配合；资源请求要写明 GPU 数、CPU 与内存，并考虑通信密集作业尽量落在同一交换域内，这部分依赖调度器配置与拓扑感知插件。\n\n### 推理服务弹性\n在线服务用 Deployment 管理副本数、健康检查与滚动更新；GPU 资源按副本整数声明，扩容受节点可用设备数限制，扩容延迟包含镜像拉取与设备分配。\n\n### 多租户配额\n命名空间配额限制各租户可请求的扩展资源总量，避免单个作业占满集群；配额与物理碎片不同，可能同时出现\"配额充足但无单点满足\"的 Pending，需要用本课脚本的思路分析。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 机制 | 优势 | 代价与边界 |\n|---|---|---|\n| 声明式控制器 | 自动收敛、故障后重建 | 状态变化有收敛延迟 |\n| 调度器 filter/score | 统一放置决策、可扩展 | 原生不保证成组调度 |\n| device plugin | GPU 变成可调度扩展资源 | 只支持整数、不可超卖 |\n| 配额与命名空间 | 多租户隔离 | 配额满足不代表物理可放置 |\n| 健康检查与重启 | 提升可用性 | 训练中断仍需检查点配合 |\n\n常见误用：只设 limit 不设 request；把 GPU 当分数资源；忽略驱逐与重启造成的训练中断；跨节点通信密集作业不做拓扑约束。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 单机基础\n[容器化](course:docker) 的 namespace、cgroup 与设备直通是 kubelet 与设备插件在本机执行的内容；本课负责决定把容器放到哪里。\n\n### 训练负载\n[分布式训练](course:distributed-training) 的并行度与通信量决定作业需要多少卡、是否必须同节点，是本课资源请求的输入。\n\n### 推理负载\n[分布式推理](course:distributed-inference) 的 SLA 与并行度影响副本数和滚动更新策略，编排层要配合其延迟模型。\n\n### 服务接口\n[gRPC 服务通信](course:grpc) 常作为集群内推理服务的调用协议，其健康检查与就绪探针可配合本课的控制器循环。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n理解整数扩展资源与成组调度的落差。\n\n### 步骤\n1. 运行调度脚本，确认三组节点的 `scheduled` 与 `placed_on`。\n2. 把 `job_gpus` 设为 10、`nodes` 设为 `[2,2,2,2]`，观察是否仍能放置以及跨节点程度。\n3. 给脚本增加\"全部 Pod 必须落在同一节点\"的约束，比较结果变化。\n4. 若装有集群，用 `kubectl describe node` 查看 `nvidia.com/gpu` 的可分配量，对照清单中的请求值。\n\n### 预期观察\n集群总空闲量足够不代表单个 Pod 或成组作业能放得下；加入同节点约束后部分配置从可调度变为 Pending。\n\n### 思考题\n- 为什么 `0.5` 张 GPU 的请求不成立？提示：device plugin 按整数设备上报且不可超卖。\n- 为什么配额充足还会 Pending？提示：区分命名空间配额与单节点可分配量。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：控制器循环做了什么\n考察点：声明式收敛。\n回答要点：持续观察实际状态、与 API server 中的期望状态求差、执行幂等动作再观察；手动删除受控 Pod 会被重建，状态变化有收敛延迟。\n\n### 问题二：调度器如何处理 GPU 资源\n考察点：filter/score 与扩展资源。\n回答要点：device plugin 以整数上报 `nvidia.com/gpu`，filter 阶段排除可分配量不足的节点，score 阶段在候选节点中择优；该资源通常不可超卖、只支持整数。\n\n### 问题三：为什么 8 卡作业会在总空闲 10 卡时 Pending\n考察点：单 Pod 不可跨节点切分与碎片。\n回答要点：扩展资源按节点上报，单 Pod 需在某节点一次凑齐请求量；若各节点只剩少量空闲，虽总量足够但无单点满足，需成组调度或整理碎片。\n\n### 问题四：device plugin 的 Allocate 做了什么\n考察点：设备发现到容器可用的衔接。\n回答要点：ListAndWatch 上报设备与健康状态，调度绑定后 kubelet 调用 Allocate 取得设备节点、库与环境变量，交由容器运行时完成直通，承接容器课程中的设备映射步骤。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Schedule GPUs 官方文档，确认扩展资源的声明方式与设备插件前提；再读 Pods 概念文档，理解 Pod 作为最小调度单位为何不能跨节点切分；然后读 Cluster Architecture 文档，把控制面组件与控制器循环对应起来；最后浏览 k8s-device-plugin 仓库，定位 ListAndWatch 与 Allocate 的实现入口。阅读时把每份材料对应回期望状态、放置决策、设备发现三类职责之一。"
+        }
+      ],
+      "related_courses": [
+        "docker",
+        "distributed-training",
+        "distributed-inference",
+        "grpc"
+      ],
+      "references": [
+        {
+          "title": "Schedule GPUs | Kubernetes",
+          "url": "https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/",
+          "kind": "docs",
+          "note": "重点读扩展资源声明与设备插件前提。"
+        },
+        {
+          "title": "Pods | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/workloads/pods/",
+          "kind": "docs",
+          "note": "重点理解 Pod 是最小调度单位及其资源共享语义。"
+        },
+        {
+          "title": "Cluster Architecture | Kubernetes",
+          "url": "https://kubernetes.io/docs/concepts/architecture/",
+          "kind": "docs",
+          "note": "重点把控制面组件与控制器循环对应起来。"
+        },
+        {
+          "title": "NVIDIA/k8s-device-plugin",
+          "url": "https://github.com/NVIDIA/k8s-device-plugin",
+          "kind": "engineering",
+          "note": "重点定位 ListAndWatch 与 Allocate 的实现入口。"
+        }
+      ]
+    },
+    {
+      "id": "grpc",
+      "title": "gRPC",
+      "title_zh": "gRPC 服务通信",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 30,
+      "prerequisites": [
+        "distributed-systems"
+      ],
+      "tags": [
+        "gRPC",
+        "Protocol Buffers",
+        "HTTP/2",
+        "流式调用"
+      ],
+      "summary": "理解 gRPC 的三层组合：Protobuf 二进制编码、HTTP/2 多路复用与四种调用方式，推导 varint 与 tag 的字节级规则，并能用标准库脚本编解码字段、用状态与 deadline 语义设计推理服务接口。",
+      "learning_objectives": [
+        "推导 varint 与 tag 的组帧规则并手工验证编码",
+        "解释 HTTP/2 多路复用、头部压缩与流式背压",
+        "说明四种调用方式与 deadline 传播",
+        "编写可运行脚本实现并校验 Protobuf 编码"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\ngRPC 把接口定义（.proto）、序列化（Protocol Buffers）与传输（HTTP/2）绑在一起：客户端调用本地存根，参数被编码成二进制帧经 HTTP/2 stream 发送，服务端解码后调用实现并返回。一个具体数字：字段号 1 的 varint 值 300 编码为 `0x08 0xAC 0x02` 三个字节，其中 `0x08` 是 tag，`0xAC 0x02` 是 300 的变长整数表示；同样的值写成 JSON 文本 \"300\" 加键名与标点往往要十几个字节。\n\n### 边界\n本课讲通信协议与接口语义，集群内服务编排见 [Kubernetes 与 AI 集群](course:kubernetes)，网络数据路径的底层旁路机制见 [RDMA 网络](course:rdma)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n AI 系统内部有大量服务间调用：推理网关到模型服务、调度器到 worker、健康检查与指标上报。REST 加 JSON 缺少类型契约，序列化开销与文本解析在高频小请求里占比明显，也没有原生的双向流与截止时间传播。大模型逐 token 输出更需要长连接流式语义。\n\n### 失败模式\n- 忽略 deadline 传播，网关超时后下游仍在计算，重试放大负载形成雪崩。\n- 用 unary 调用返回整段生成结果，首 token 延迟被拉高，无法做流式输出。\n- 客户端流式发送过快而服务端处理慢，缺少背压导致缓冲膨胀与内存增长。\n- .proto 字段号被复用或随意改动，新旧客户端混跑时静默解析出错数据。\n- 把 HTTP/2 多路复用当成提高单连接带宽的手段，它解决的是队头阻塞与连接数，不增加链路带宽。\n\n这些问题都源于只把 gRPC 当成\"更快的 HTTP 接口\"。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### varint 与 tag\nProtobuf 的 varint 用每字节低 7 位存数据、最高位作 continuation 标志；tag 由字段号与线类型组成：\n\n```math\ntag = (field_number << 3) | wire_type\n```\n\n其中 `field_number` 是 .proto 中定义的字段编号，`wire_type` 表示后续值的编码方式（0 为 varint，2 为长度前缀的字节串），`<<` 是左移。数值例子：字段 1 的 varint 字段，`tag = (1<<3)|0 = 8 = 0x08`；值 300 的二进制为 $1_0010_1100$，拆成两个 7 位组：低组 `0101100 = 0x2C` 置 continuation 位得 $0xAC$，高组 `0000010 = 0x02`，于是编码为 `0x08 0xAC 0x02`。逐位解释：第一字节 `0xAC = 1010_1100` 的最高位 1 表示还有后续字节，低 7 位 $010_1100 = 44$；第二字节 `0x02 = 0000_0010` 最高位 0 表示结束，低 7 位 2 贡献 $2\\times 128 = 256$，$256 + 44 = 300$。\n\n### HTTP/2 与调用方式\ngRPC 把每次 RPC 映射到一个 HTTP/2 stream，多个 stream 可在同一 TCP 连接上并发，靠帧交错避免应用层的队头阻塞；头部经 HPACK 压缩，元数据以键值形式放在 HEADERS 帧中。四种调用方式分别是 unary、server streaming、client streaming 与 bidirectional streaming；流式调用按消息为粒度传递，接收方通过就绪信号形成背压。deadline 以元数据随调用传播，下游可据此提前终止计算，这与 [分布式系统基础](course:distributed-systems) 的超时与重试放大直接相关。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n客户端存根 ──▶ .proto 生成的序列化代码\n      │  tag + varint / 长度前缀字节串\n      ▼\nHTTP/2 连接 ──▶ 多个 stream 帧交错（HPACK 压缩元数据）\n      │  deadline / 状态码随元数据传播\n      ▼\n服务端 ──▶ 解码消息 ──▶ 调用业务 handler\n      │  unary 单响应 或 流式多次响应\n      ▼\n响应帧 ──▶ 客户端反序列化 ──▶ 就绪信号形成背压\n      │\n      ▼\n错误以状态码返回，超时触发下游取消\n```\n\n数据流要点：请求被编码成带 tag 的二进制消息，封装进 HTTP/2 帧；流式响应在同一 stream 上分多次返回，接收方控制读取节奏形成背压。组件职责上，生成代码管编解码、HTTP/2 管复用与帧序、运行时管 deadline 与状态码；时序上超时取消会沿调用链传播，下游未完成计算应被中止而非继续占用资源。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可运行：varint 与 tag 编解码\n下面只用标准库，复现字段编码并用 `0x08 0xAC 0x02` 验证。\n\n```python\ndef varint(n):\n    out = bytearray()\n    while True:\n        b = n & 0x7F\n        n >>= 7\n        out.append(b | (0x80 if n else 0))\n        if not n: return bytes(out)\n\ndef read_varint(buf, pos=0):\n    val, shift = 0, 0\n    while True:\n        b = buf[pos]; pos += 1\n        val |= (b & 0x7F) << shift\n        if not (b & 0x80): return val, pos\n        shift += 7\n\ndef encode_varint_field(number, value):\n    tag = (number << 3) | 0\n    return varint(tag) + varint(value)\n\nmsg = encode_varint_field(1, 300)\nprint('bytes =', msg.hex(' '), 'len =', len(msg))\ntag, p = read_varint(msg, 0)\nval, p = read_varint(msg, p)\nprint('field =', tag >> 3, 'wire =', tag & 7, 'value =', val)\n```\n\n预期输出：`bytes = 08 ac 02`、$\\operatorname{len} = 3$、`field = 1`、`wire = 0`、`value = 300`。把 `value` 改成 127 与 128 可看到编码长度从 2 字节变为 3 字节，直观展示 varint 按 7 位分段的边界；这正是小整数省字节、大整数可能比定长更长的取舍。\n\n### 接口定义骨架\n下面是 .proto 片段，说明流式输出与字段号约束；生成代码需 `grpcio-tools` 一类工具链。\n\n```text\nsyntax = \"proto3\";\nservice Generator {\n  rpc Generate (Request) returns (stream Token);\n}\nmessage Request { string prompt = 1; int32 max_tokens = 2; }\nmessage Token { string text = 1; bool finished = 2; }\n```\n\n设计要点：`returns (stream Token)` 支持逐 token 返回，让首 token 不必等整段生成；字段号一旦发布不可复用，新增字段使用新编号以保证向后兼容。具体生成器与运行时 API 以所用语言版本的官方文档为准。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 推理网关与模型服务\n网关用 unary 或 server streaming 调用模型服务，deadline 需从入口一路传到执行侧；流式输出让逐 token 结果尽早返回，同时用背压控制缓冲占用。\n\n### 健康检查与负载均衡\n标准健康检查接口让 [Kubernetes 与 AI 集群](course:kubernetes) 的探针判断实例就绪，HTTP/2 长连接需配合负载均衡器的连接级与请求级策略，避免流量集中。\n\n### 集群内控制面通信\n调度器、worker 与参数服务之间的小请求适合二进制编码与多路复用；但要区分这类控制面调用与 [RDMA 网络](course:rdma) 负责的大块梯度数据路径，二者不应混用同一条链路。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| Protobuf 二进制编码 | 小整数省字节、有类型契约 | 需生成代码、可读性差、调试需解码工具 |\n| HTTP/2 多路复用 | 减少连接数、避免应用层队头阻塞 | 不增加链路带宽，TCP 层队头阻塞仍在 |\n| 流式调用 | 首 token 早返回、天然背压 | 长连接管理与取消逻辑更复杂 |\n| deadline 传播 | 下游可提前终止、抑制雪崩 | 超时设置不当反而引发重试风暴 |\n| 强类型 .proto | 跨语言一致、演进可控 | 字段号不可复用，演进需规范 |\n\n常见误用：忽略 deadline 传播；用 unary 返回整段生成结果；复用已发布字段号；把 gRPC 用于大块梯度传输而绕过更合适的数据路径。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 失败与超时模型\n[分布式系统基础](course:distributed-systems) 的部分失败、超时与重试放大，解释了本课 deadline 传播与幂等设计为何必要。\n\n### 推理服务\n[分布式推理](course:distributed-inference) 的流式输出与 SLA 指标给出 gRPC 接口设计的延迟约束，二者是协议与负载的关系。\n\n### 编排与探针\n[Kubernetes 与 AI 集群](course:kubernetes) 用健康检查与就绪探针判断服务可用，gRPC 提供相应接口语义。\n\n### 部署边界\n[容器化](course:docker) 决定服务运行在哪个镜像与网络 namespace 中，端口与设备映射需与 gRPC 长连接一并配置。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n验证 varint 与 tag 的字节级规则，理解流式与 deadline。\n\n### 步骤\n1. 运行脚本，确认 `bytes = 08 ac 02` 与解码出的 `value = 300`。\n2. 分别编码 127、128、16383、16384，记录编码长度并解释 7 位分段边界。\n3. 把 `wire_type` 改为 2 并编码一个长度前缀字符串，理解 tag 的低 3 位含义。\n4. 推理一个 server streaming 调用在客户端取消后，服务端应如何依据 deadline 中止生成。\n\n### 预期观察\n编码长度在 2⁷、2¹⁴ 这类边界处跳变；取消信号沿调用链传播后，下游不应继续占用计算资源。\n\n### 思考题\n- 为什么 300 需要两个字节而 127 只需要一个？提示：按每字节 7 位数据位重新分段。\n- 为什么 HTTP/2 多路复用不能提高单连接带宽？提示：它解决的是帧交错与队头阻塞，链路带宽由更下层决定。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：推导 tag 与 varint 编码\n考察点：字节级组帧规则。\n回答要点：`tag = (field_number<<3)|wire_type`；varint 每字节低 7 位存数据、最高位表示后续；字段 1 值 300 编码为 `0x08 0xAC 0x02`。\n\n### 问题二：四种调用方式如何选\n考察点：unary 与流式语义。\n回答要点：单次请求响应用 unary；逐 token 生成用 server streaming；大输入上传用 client streaming；双向实时交互用 bidi streaming；流式调用需处理背压与取消。\n\n### 问题三：deadline 为什么必须传播\n考察点：超时与重试放大。\n回答要点：网关超时后若下游仍计算，重试会放大负载形成雪崩；deadline 随元数据传播可让下游提前终止，配合幂等设计控制重试风暴。\n\n### 问题四：为什么字段号不可复用\n考察点：二进制兼容与演进。\n回答要点：编码依赖字段号而非名字，复用旧号会让新旧客户端把同一 tag 解释成不同类型或含义，造成静默错误；新增字段应使用新编号。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 Introduction to gRPC 建立 .proto、存根与四种调用方式的整体图景；再读 Protobuf Encoding 文档，把 varint、tag 与线类型的规则逐条对应到本课脚本；然后读 Python Basics 教程，看流式调用与错误处理在运行时的写法；最后浏览 grpc 仓库了解 HTTP/2 与状态码的实现入口。阅读时把每个语言构造对应回编码、复用、调用语义三类职责之一。"
+        }
+      ],
+      "related_courses": [
+        "distributed-systems",
+        "distributed-inference",
+        "kubernetes",
+        "docker"
+      ],
+      "references": [
+        {
+          "title": "Introduction to gRPC",
+          "url": "https://grpc.io/docs/what-is-grpc/introduction/",
+          "kind": "docs",
+          "note": "重点读 .proto、存根与四种调用方式的定义。"
+        },
+        {
+          "title": "Encoding | Protocol Buffers Documentation",
+          "url": "https://protobuf.dev/programming-guides/encoding/",
+          "kind": "docs",
+          "note": "重点读 varint、tag 与线类型的字节级规则。"
+        },
+        {
+          "title": "Basics tutorial | Python | gRPC",
+          "url": "https://grpc.io/docs/languages/python/basics/",
+          "kind": "docs",
+          "note": "重点看流式调用与状态码、错误处理写法。"
+        },
+        {
+          "title": "grpc/grpc",
+          "url": "https://github.com/grpc/grpc",
+          "kind": "engineering",
+          "note": "重点定位 HTTP/2 传输与状态语义的实现入口。"
+        }
+      ]
+    },
+    {
+      "id": "high-performance-computing",
+      "title": "High Performance Computing",
+      "title_zh": "高性能计算",
+      "module_id": "infrastructure",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 35,
+      "prerequisites": [
+        "gpu-architecture",
+        "rdma"
+      ],
+      "tags": [
+        "HPC",
+        "MPI",
+        "Amdahl",
+        "BLAS"
+      ],
+      "summary": "把 AI 集群当 HPC 系统来理解：MPI rank 与集合通信、BLAS 层级、Amdahl 与 Gustafson 加速比、并行效率与互联拓扑，能用可复现脚本计算扩展曲线并判断等效率点。",
+      "learning_objectives": [
+        "推导 Amdahl 与 Gustafson 加速比及并行效率",
+        "解释 MPI rank、集合操作与 BLAS 的算力层级",
+        "说明互联拓扑、检查点 I/O 对扩展效率的影响",
+        "编写脚本计算扩展曲线并定位效率下降点"
+      ],
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义\nHPC 研究如何把计算扩展到大量节点并维持效率，其工具箱包括 MPI 消息传递、BLAS/LAPACK 数值库、并行文件系统与高速互联；大规模训练本质上就是这类系统。一个具体数字：若程序中 5% 的部分必须串行，Amdahl 定律给出的加速上限是 1/0.05 = 20 倍，无论堆多少节点都无法突破；这个约束直接决定了数据加载、检查点与参数更新等环节必须并行化。\n\n### 边界\n本课讲集群级的扩展模型与数值库层级，单机内核的算力与带宽判定见 [算力与 Roofline 模型](course:flops-and-roofline)，GPU 内部执行模型见 [GPU 架构](course:gpu-architecture)。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要\n模型与数据规模增长远超单节点能力，必须把计算分散到成百上千个节点；此时每节点算得快已不够，通信、I/O、故障与负载不均共同决定实际加速比。传统 HPC 几十年积累的扩展定律与互联经验，正好解释了训练集群里常见的\"加卡不加速\"。\n\n### 失败模式\n- 强扩展下每节点分到的数据越来越小，计算时间下降而通信时间不降，效率快速衰减。\n- 检查点集中写同一并行文件系统的少量目标，I/O 成为新的串行段，抵消计算并行收益。\n- 节点间互联拓扑被忽略，集合通信跨越多级交换机，最慢链路决定整体带宽。\n- 用峰值算力估算训练时间，忽略 BLAS 库在不同矩阵规模下的实际效率与内存带宽限制。\n- 节点数增加后故障概率上升，却没有相应缩短检查点周期，平均有效计算时间下降。\n\n这些都要求把加速比公式与系统开销账本结合起来。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### Amdahl 与 Gustafson\n设串行比例 $f$、并行节点数 $N$，Amdahl 定律给出固定问题规模下的加速比\n\n```math\nS_Amdahl = 1 / (f + (1 - f) / N)\n```\n\n其中 $f$ 是必须串行执行的部分占比，$N$ 是并行单元数；$N \\to \\infty$ 时上界为 $1/f$。数值例子：f=0.05、N=64 时 $S = 1/(0.05+0.95/64) \\approx 15.4$，并行效率 $E = S/N \\approx 0.24$；也就是说 64 个节点只相当于约 15 个节点的算力。若问题规模随节点数一起放大（弱扩展），可用 Gustafson 形式\n\n```math\nS_Gustafson = f + N \\times  (1 - f)\n```\n\n其中 $f$ 仍是串行部分在放大后总时间中的占比，$N$ 同上；f=0.05、N=64 时 $S \\approx 0.05 + 64\\times 0.95 = 60.85$，效率约 0.95。两者并不矛盾：前者固定问题规模，后者按可用资源放大问题规模，训练中增大全局 batch 更接近后者的思路，但要评估收敛影响。\n\n### 通信开销与等效率\n把通信时间加入串行段，可写成\n\n```math\nS = N / (1 + c \\times  N / W)\n```\n\n其中 $N$ 是节点数，$W$ 是每节点的问题规模（计算量），$c\\times N/W$ 刻画随规模增长的通信与同步开销占比；$W$ 随 $N$ 按比例增大才能维持效率不变，这一条件即等效率点。数值例子：若 c 固定，把 W 与 N 同时加倍，比值 $N/W$ 不变，效率保持稳定；只加节点不加问题规模则 $N/W$ 增大，效率下降。\n\n### MPI 与 BLAS 层级\nMPI 把作业组织成若干 rank，通过点对点与集合操作交换数据；集合操作的实现与 [NCCL 集合通信](course:nccl) 的 ring/tree 属同一类算法账本。BLAS 把矩阵运算按访存与计算特征分成不同层级：向量-向量、矩阵-向量、矩阵-矩阵，后者算术强度最高、最能利用缓存与矩阵核心，因此 GEMM 通常是能达到峰值算力比例最高的操作。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "```diagram\n作业调度器 ──▶ 分配 N 个节点 / rank\n      │  MPI_Init：建立 rank 空间与通信域\n      ▼\n每节点：本地 BLAS / 算子库 ──▶ CPU 或 GPU 计算\n      │  集合通信：all-reduce / all-gather\n      ▼\n互联拓扑：节点内高速链路 ──▶ 交换机层级 ──▶ 跨机链路\n      │\n      ▼\n并行文件系统：检查点读写、数据集加载\n      │\n      ▼\n全局步：计算 → 通信 → 同步 → 检查点（周期性）\n```\n\n数据流要点：计算主要由本地数值库完成，集合通信经互联汇聚梯度或参数，检查点周期性写入共享文件系统。组件职责上，调度器管资源分配、MPI 管 rank 与消息、BLAS 管本地算力、文件系统管持久化；时序上每个全局步都包含通信与同步，串行段与 I/O 段直接决定 $f$ 的大小。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现：扩展曲线与效率\n下面脚本只用标准库，输出 Amdahl、Gustafson 与带通信项的效率曲线。\n\n```python\ndef amdahl(f, N): return 1.0 / (f + (1 - f) / N)\ndef gustafson(f, N): return f + N * (1 - f)\ndef efficiency(S, N): return S / N\ndef with_comm(N, W, c=0.1): return N / (1 + c * N / W)\n\nfor N in (1, 8, 64, 256):\n    S = amdahl(0.05, N)\n    print('N=', N, 'S=', round(S, 2), 'E=', round(efficiency(S, N), 3))\nprint('gustafson@64 =', round(gustafson(0.05, 64), 2))\nprint('iso W=N: ', [round(with_comm(N, N), 2) for N in (1, 8, 64)])\nprint('fixed W=8:', [round(with_comm(N, 8), 2) for N in (1, 8, 64)])\n```\n\n预期输出：N=1 时 $S=1.0$、N=8 时约 `5.93`、N=64 时约 `15.42`、N=256 时约 `18.62`，效率从 1.0 一路降到约 0.073（N=64 时约 0.241）；`gustafson@64 = 60.85`；`iso W=N` 三档恒为 $0.91N$ 量级（效率稳定），`fixed W=8` 时随 N 增大增长明显放缓。这组数字把\"加节点不加问题规模\"与\"等效率扩展\"的差别量化出来；脚本中的 $c$ 是通信开销比例假设，应按实测拟合。\n\n### 结构化流程：评估一次扩展\n1. 固定问题规模测单个节点耗时，拆分出串行段、计算段、通信段与 I/O 段。\n2. 用 $f$ 估计 Amdahl 上界，判断继续加节点是否还有意义。\n3. 逐步增大 $N$ 与全局 batch，用 $S = N/(1 + cN/W)$ 拟合通信参数 $c$。\n4. 观测集合通信时间占比与检查点写带宽，定位新的串行段。\n5. 结合 [算力与 Roofline 模型](course:flops-and-roofline) 判断单节点算力是否已接近带宽上限，再决定优化方向。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 大规模预训练集群\n按等效率思路让每节点的问题规模随节点数增长，同时评估全局 batch 对收敛的影响；互联拓扑决定集合通信能落在哪一层交换机内，通信密集的并行维度宜放在节点内。\n\n### 检查点与并行 I/O\n检查点写入要分散到多个目标并控制周期：周期过短放大 I/O 串行段，过长则在故障率随节点数上升时损失更多有效计算时间；这两者共同影响 $f$。\n\n### 数值库选型\nGEMM 主导的负载优先使用高度优化的 BLAS 与矩阵核心库，小矩阵或逐元素算子则更容易受访存限制；判断依据是算术强度与实测有效算力，而非库的峰值数字。\n\n> **时点声明：** 具体库版本、硬件峰值与互联规格会随时间变化，应核对最新官方资料与本机实测。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "| 维度 | 优势 | 代价与边界 |\n|---|---|---|\n| 强扩展（固定问题） | 缩短单次迭代时间 | 通信占比上升，效率迅速下降 |\n| 弱扩展（放大问题） | 维持效率、利用更多节点 | 全局 batch 变化影响收敛 |\n| 高速互联 | 压低集合通信的 $c$ | 拓扑层级与成本约束 |\n| 并行文件系统 | 支撑大数据集与检查点 | 集中写入易成新串行段 |\n| 优化 BLAS | GEMM 接近峰值算力 | 小算子仍受内存带宽限制 |\n\n常见误用：用峰值算力估算训练时间；只加节点不加问题规模；忽略检查点 I/O 对 $f$ 的贡献；把 Amdahl 与 Gustafson 的结论混用而不说明问题规模假设。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 设备算力\n[GPU 架构](course:gpu-architecture) 与 [算力与 Roofline 模型](course:flops-and-roofline) 给出单节点算力与带宽上限，是扩展曲线的起点而非终点。\n\n### 互联\n[RDMA 网络](course:rdma) 解释集合通信跨节点时如何压低 $\\alpha$ 与拷贝开销，直接影响本课 $c\\times N/W$ 中的通信系数。\n\n### 训练负载\n[分布式训练](course:distributed-training) 的显存账本与气泡公式给出 $W$ 的具体构成，本课把它放进集群级加速比模型。\n\n### 集合算法\n[NCCL 集合通信](course:nccl) 的 ring 与 α-β 模型细化了本课通信项随节点数增长的形态，可用于拟合 $c$。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 目标\n用扩展曲线定位效率下降点。\n\n### 步骤\n1. 运行脚本，确认 N=64 时 $S\\approx 15.42$、$E\\approx 0.241$ 与 `gustafson@64 = 60.85`。\n2. 把 $f$ 改为 0.01，观察 Amdahl 上界从 20 倍变为 100 倍后曲线的变化。\n3. 调整 $c$ 与 $W$，找出 `fixed W=8` 下效率下降一半的节点数。\n4. 用 `iso W=N` 与实测训练步时长对照，判断自己的作业更接近强扩展还是弱扩展。\n\n### 预期观察\n串行比例小幅下降就能显著抬高上界；固定问题规模下通信项很快主导；等效率扩展需要问题规模与节点数同步增长。\n\n### 思考题\n- 为什么 Amdahl 与 Gustafson 结论差别巨大？提示：一个固定问题规模，一个按资源放大规模。\n- 为什么检查点 I/O 会进入 $f$？提示：它是全局步中难以并行的串行段。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：推导 Amdahl 上界\n考察点：串行比例与渐近极限。\n回答要点：$S = 1/(f+(1-f)/N)$，$N\\to \\infty$ 时上界 $1/f$；f=0.05 时最多 20 倍，f=0.05、N=64 时约 15.4 倍、效率约 0.24。\n\n### 问题二：强扩展与弱扩展的差别\n考察点：问题规模假设。\n回答要点：强扩展固定规模、随 N 增大通信占比上升；弱扩展按 N 放大问题规模，用 Gustafson 形式可维持高效率，但训练中要评估全局 batch 对收敛的影响。\n\n### 问题三：等效率条件说明什么\n考察点：$W$ 与 $N$ 的比例。\n回答要点：$S = N/(1+cN/W)$ 中保持 $W/N$ 不变才能维持效率；只加节点不加问题规模会让 $cN/W$ 增大，效率下降。\n\n### 问题四：为什么 GEMM 最容易接近峰值算力\n考察点：算术强度与内存复用。\n回答要点：矩阵-矩阵运算的算术强度最高，可充分复用缓存与矩阵核心；向量或逐元素算子更多受内存带宽限制，实际有效算力远低于峰值。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "建议顺序：先读 MPI Documents 页面，理解 rank、通信域与集合操作的官方定义；再读 Open MPI Documentation 查具体实现的接口与环境变量；然后读 BLAS 主页，把 Level 1/2/3 的分类与算术强度对应起来；最后浏览 TOP500 了解真实集群的互联与规模背景。阅读时把每份材料对应回加速比公式里的 $f$、$c$、$W$ 三个量之一，并用本课脚本复算示例规模。"
+        }
+      ],
+      "related_courses": [
+        "gpu-architecture",
+        "rdma",
+        "distributed-training",
+        "flops-and-roofline",
+        "nccl"
+      ],
+      "references": [
+        {
+          "title": "MPI Documents",
+          "url": "https://www.mpi-forum.org/docs/",
+          "kind": "docs",
+          "note": "重点读 rank、通信域与集合操作的官方定义。"
+        },
+        {
+          "title": "Open MPI Documentation",
+          "url": "https://www.open-mpi.org/doc/",
+          "kind": "docs",
+          "note": "重点查集合操作接口与运行时配置入口。"
+        },
+        {
+          "title": "BLAS (Basic Linear Algebra Subprograms)",
+          "url": "https://www.netlib.org/blas/",
+          "kind": "docs",
+          "note": "重点看 Level 1/2/3 的分类与运算定义。"
+        },
+        {
+          "title": "TOP500",
+          "url": "https://www.top500.org/",
+          "kind": "engineering",
+          "note": "重点看真实集群规模与互联形态的统计背景。"
+        }
+      ]
+    }
+  ]
+}

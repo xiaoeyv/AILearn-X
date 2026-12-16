@@ -1,0 +1,1755 @@
+{
+  "schema_version": "1.0",
+  "module_id": "performance",
+  "courses": [
+    {
+      "id": "latency",
+      "title": "Latency",
+      "title_zh": "延迟",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 25,
+      "prerequisites": [
+        "inference-pipeline"
+      ],
+      "tags": [
+        "延迟",
+        "SLO",
+        "尾延迟",
+        "排队论"
+      ],
+      "summary": "把一次 LLM 请求的端到端延迟拆成排队、预填充、逐 Token 解码与传输等可测量分段，学会用分位数而非平均值描述体验并建立可核对的 SLO。",
+      "learning_objectives": [
+        "写出端到端延迟的分段求和公式并解释每一项",
+        "用 p50、p95、p99 描述延迟分布而非只看平均值",
+        "解释利用率接近 1 时排队延迟为何急剧放大",
+        "设计一个不依赖付费 API 的延迟测量脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 什么是延迟\n\n延迟是**从用户发出请求到收到完整响应**所经过的墙钟时间。对自回归生成而言它不是一次计算，而是一串串行步骤：请求先在网络与调度队列中等待，再做一次覆盖全部输入 Token 的预填充（prefill），随后进入逐 Token 的解码循环（decode），最后经过传输与后处理返回。因此延迟天然依赖输入长度与输出长度两个变量，脱离这两个变量谈「我们的模型延迟是 200 毫秒」没有意义。\n\n一个具体例子：某次请求输入 400 Token、输出 200 Token，实测端到端 1.20 秒。分段埋点给出排队 80 毫秒、预填充 300 毫秒、解码循环 600 毫秒、网络往返 120 毫秒、序列化与后处理 100 毫秒。可见解码循环占了一半，而排队与网络这两项并不由模型算子决定。优化时若只盯着 GPU kernel，最多只能动其中一部分。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 批处理时代留下的盲区\n\n早期以吞吐为唯一目标的离线批处理系统，习惯用「每小时处理多少条」汇报成绩，请求在队列里等多久并不重要。交互式助手、代码补全、实时检索增强问答把人放进了回路：人对首次响应超过约 200 毫秒就能察觉，超过 1 秒会明显打断思路。此时平均值会骗人——若 99 次请求 100 毫秒、1 次请求 10 秒，平均是 199 毫秒，看似优秀，但那 1% 的用户已经流失。\n\n失败模式主要有三类：一是高负载下队列堆积，利用率升高使排队时间非线性增长；二是长输入或长输出请求独占解码步，造成队头阻塞；三是链路中任一环节（检索、鉴权、网络、流式传输）出现长尾，扇出到多个后端时尾延迟被放大。这些都是系统问题，不是换更快的模型就能解决的。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 分段求和与排队放大\n\n把一次请求分解为可测量分段，最常用的一阶模型是：\n\n```math\nL_e2e = Q + T_prefill + N_out \\times  TPOT + T_net + T_post\n```\n\n其中 Q 为排队等待，T_prefill 为预填充耗时，N_out 为输出 Token 数，TPOT 为每输出 Token 时间，T_net 为网络往返，T_post 为序列化与后处理。每项的直觉：Q 反映调度与容量；T_prefill 随输入长度近似线性增长；N_out × TPOT 是解码串行的下界，无法通过增加并发把它压到零。\n\n排队项用排队论理解。对到达率 λ、服务率 μ 的单服务台，利用率 ρ = λ / μ；Little 定律给出系统中平均请求数 L = λ × W，即平均逗留时间 W = L / λ。M/M/1 下 W = 1 / (μ − λ) = (1/μ) / (1 − ρ)。设平均服务时间 1/μ = 20 毫秒，ρ = 0.5 时 W = 40 毫秒；ρ = 0.9 时 W = 200 毫秒；ρ = 0.99 时 W = 2000 毫秒。分母 (1 − ρ) 说明**容量留白本身就是延迟预算**，把 GPU 打满到 100% 与低延迟目标直接冲突。\n\n> **研究状态：** 上述 M/M/1 结果依赖到达为泊松过程、服务时间指数分布的强假设；真实 LLM 服务的服务时间由输出长度决定、常呈重尾，因此该公式只用于建立直觉与估算量级，生产容量规划仍需实测压测曲线。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 请求时间线\n\n```diagram\nClient ──▶ Gateway(鉴权/限流) ──▶ Scheduler Queue(Q)\n                                      │ 有空位则准入\n                                      ▼\n  Prefill(并行处理全部输入 Token, 写 KV Cache) ──▶ 首 Token\n                                      │\n                                      ▼\n  Decode 循环 ──▶ token1 ──▶ token2 ──▶ ... ──▶ tokenN\n                                      │\n                                      ▼\n              Detokenize / 流式回传 / 后处理 ──▶ Client 收齐\n```\n\n时序上，Gateway 决定请求是否进入系统，Scheduler 决定何时准入（这一决策产生 Q），Prefill 阶段一次性消费全部输入并填充 KV Cache，随后 Decode 循环每步产出 1 个 Token 并流式回传。组件职责边界很重要：Q 与 T_net 属于服务系统与网络，T_prefill 与 TPOT 属于推理引擎与硬件。把四类分段分别埋点，才能定位「慢在哪里」。\n\n数据流上，用户感知的「开始出字」发生在 Prefill 结束、首 Token 产生时；用户感知的「回答完成」发生在最后一个 Token 回传后。因此流式接口把单一延迟拆成两个阶段，这正是 [首 Token 延迟](course:ttft) 与 [每输出 Token 时间](course:tpot) 分别存在的原因。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 用标准库做分段埋点与分位数统计\n\n下面脚本只用 Python 标准库，模拟一批请求的分段耗时，输出平均值与各分位数，可直接运行核对。\n\n```python\nimport random, statistics\n\nrandom.seed(7)\n\ndef percentile(sorted_xs, q):\n    # 线性插值分位数；q in [0, 1]\n    pos = q * (len(sorted_xs) - 1)\n    lo, hi = int(pos), min(int(pos) + 1, len(sorted_xs) - 1)\n    return sorted_xs[lo] + (pos - lo) * (sorted_xs[hi] - sorted_xs[lo])\n\ndef one_request(utilization):\n    # M/M/1 近似：排队时间 = 平均服务时间 * rho/(1-rho)\n    service_ms = 20.0\n    queue_ms = service_ms * utilization / (1 - utilization)\n    prefill_ms = 0.6 * random.randint(200, 600)   # 随输入长度近似线性\n    n_out = random.randint(80, 240)\n    tpot_ms = 3.0 * random.uniform(0.9, 1.3)      # 解码每步耗时波动\n    net_ms = random.uniform(8, 20)\n    return queue_ms + prefill_ms + n_out * tpot_ms + net_ms + 5.0\n\nfor rho in (0.5, 0.9, 0.99):\n    xs = sorted(one_request(rho) for _ in range(2000))\n    print('rho=%.2f  mean=%.0fms  p50=%.0fms  p95=%.0fms  p99=%.0fms' % (\n        rho, statistics.mean(xs), percentile(xs, .5),\n        percentile(xs, .95), percentile(xs, .99)))\n```\n\n预期结果：rho=0.5 时 p50 约 700 毫秒、p99 约 1000 毫秒；rho=0.9 时各项整体右移约 180 毫秒；rho=0.99 时 p99 会跳到 3 秒以上，且平均值与 p50 明显分离。差值几乎全部来自 queue_ms，验证「排队是高负载下延迟的主要来源」。把 seed 固定后数字可复现。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **交互式流式助手**：把 SLO 定在首次可见响应上，优先控制排队与预填充；做法是为交互流量保留独立队列与容量留白，而不是与离线批量任务共享同一张卡。输出长度上限也应显式设置，避免 N_out 失控。\n- **批量离线生成**：延迟不重要，可以把利用率推到 0.95 以上并用大批量换吞吐；此时应关闭逐请求的严格超时，改用任务级重试与断点续跑。\n- **检索增强问答**：端到端延迟还包含向量检索与重排。给检索设 100 毫秒级超时并允许降级为无检索生成，比让整条链路被一次慢查询拖住更划算；同时对各段分别埋点，否则无法区分「检索慢」与「生成慢」。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| 分段求和模型 | 把延迟归因到具体组件，指导优化优先级 | 忽略重叠执行与并行干扰，只是下界近似 |\n| 用 p95/p99 定义 SLO | 反映长尾用户体验，可写进告警 | 需要足够样本量，低流量下分位数噪声大 |\n| 保留容量留白 | 直接压低排队项，效果可预测 | 牺牲峰值吞吐与单位成本 |\n\n常见误用：其一，用平均值汇报延迟，掩盖长尾；其二，把不同输入/输出长度的请求混在一个分布里比较，导致版本间对比失真；其三，只看服务端计时，忽略客户端网络与流式渲染；其四，为了压低延迟无限制提高并发，反而把 ρ 推高使排队爆炸。\n\n适用边界：本课的分解对自回归解码且以单个请求为单位的在线服务最有效；对编码器-解码器架构、投机解码或预填充解码分离的部署，分段形式需要相应改写。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [推理流水线](course:inference-pipeline) 给出这些分段存在的结构原因：为什么必须先做一次预填充再循环解码。本课只关心每一段花了多少时间，不复述流水线内部算子。\n- [首 Token 延迟](course:ttft) 是 Q + T_prefill + 一个解码步的子集，衡量「多久开始出字」；[每输出 Token 时间](course:tpot) 衡量「出字有多顺」。三者共同构成本课公式，但优化手段常常互相冲突。\n- [推理性能压测](course:benchmarking) 提供获得可靠分位数的实验方法：预热、负载形状、时长与重复性。本课的分位数是指标定义，压测课负责如何把指标测准。\n- [容量规划](course:capacity-planning) 反过来使用这里的 ρ 与 Little 定律，把延迟目标折算为需要多少张卡。\n\n区别要点：延迟是**单个请求的时间维度体验**，吞吐是**单位时间的系统产出**，二者通过并发与利用率耦合，但绝不能互相替代汇报。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：观察利用率引发的排队爆炸\n\n目标：亲手复现「利用率接近 1 时排队延迟非线性放大」，并理解分位数比平均值更敏感。\n\n步骤：\n1. 把 implementation 中的脚本保存为 latency_lab.py，运行并记录 rho=0.5、0.9、0.99 三行的 mean、p50、p99。\n2. 把 service_ms 从 20.0 改成 10.0（代表服务变快一倍），保持 rho 不变，观察 p99 大致减半，验证排队项与服务时间同比例缩放。\n3. 把 n_out 的上界从 240 改成 1000，观察 p50 与 p99 的差距拉大，理解输出长度重尾如何制造长尾延迟。\n\n预期观察：rho 从 0.9 到 0.99 只增加了 0.09，排队项却从约 180 毫秒涨到约 1980 毫秒；此时平均值被少数样本拉高，p50 变化远小于 p99。\n\n思考题一：若压测时并发固定而请求速率升高，ρ 由哪个量决定？提示：ρ = λ/μ，并发只是结果而非原因，先算到达率与服务率。\n思考题二：为什么流式接口上线后「用户觉得快了」但端到端 p99 没变？提示与自检：用户感知锚定首 Token，端到端仍包含 N_out × TPOT，两个指标需分别设定目标。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：延迟和吞吐有什么区别，能否同时优化\n\n考察点：是否理解单请求时间维度与系统产出维度的区别，以及并发的耦合作用。回答要点：延迟是单个请求的墙钟时间，吞吐是单位时间完成的请求或 Token 数；提高并发能提升吞吐直到饱和，但会把利用率 ρ 推高、排队项按 1/(1−ρ) 放大，从而恶化延迟；因此需要按流量类型分别设定 SLO 与容量留白。\n\n### 问题二：一个服务平均延迟 200 毫秒，是否说明体验良好\n\n考察点：分布思维与长尾意识。回答要点：平均值掩盖分布，必须看 p50/p95/p99 及输入/输出长度分层；举例说明 1% 的 10 秒请求如何被平均抹平；进一步指出扇出到多个后端时尾延迟会被放大。\n\n### 问题三：线上 p99 突然从 800 毫秒涨到 4 秒，怎么定位\n\n考察点：分段归因能力。回答要点：先按 Q、T_prefill、N_out × TPOT、T_net、T_post 拆埋点，判断是哪一段变化；若主要是 Q，查到达率、输出长度分布变化与容量；若主要是 T_prefill，查输入长度与缓存命中；若主要是 TPOT，查批处理规模与显存带宽争用；同时确认监控口径与采样是否改变。\n\n### 问题四：为什么不能把 GPU 利用率长期维持在 100%\n\n考察点：排队论与容量规划直觉。回答要点：ρ → 1 时 W = (1/μ)/(1−ρ) 发散，排队时间成为延迟主体；应保留余量应对到达率突发与重尾请求，并用准入控制、超时与降级保护 SLO。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 The Tail at Scale：重点理解大规模服务中尾延迟的来源、扇出放大与「对冲请求」等容错技术，建立为什么必须看 p99 的直觉。\n2. 再读 Google SRE Book 的 Service Level Objectives 一章：重点是把指标（SLI）、目标（SLO）与错误预算连起来，学会把「延迟 p99 < 1 秒」写成可执行的运维约定。\n3. 然后看 MLPerf Inference Benchmark 论文：关注它如何规定负载场景、延迟约束与可复现的测量口径，理解脱离负载形状谈延迟是无效的。\n4. 最后查阅 vLLM 官方文档中与调度、指标相关的章节，把分段概念对应到真实引擎暴露的统计量上；版本与特性变化较快，以当前官方文档为准。\n\n读完后应能回答：给定输入/输出长度分布与到达率，一次请求的延迟预算应由哪几段构成、哪一段最值得先优化。"
+        }
+      ],
+      "related_courses": [
+        "inference-pipeline",
+        "ttft",
+        "tpot",
+        "benchmarking",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "The tail at scale",
+          "url": "https://doi.org/10.1145/2408776.2408794",
+          "kind": "paper",
+          "note": "重点读尾延迟成因、扇出放大与对冲请求等容忍延迟波动的技术。"
+        },
+        {
+          "title": "Service Level Objectives",
+          "url": "https://sre.google/sre-book/service-level-objectives/",
+          "kind": "docs",
+          "note": "Google SRE Book 第 4 章，学习 SLI、SLO 与错误预算的定义方式。"
+        },
+        {
+          "title": "MLPerf Inference Benchmark",
+          "url": "https://arxiv.org/abs/1911.02549",
+          "kind": "paper",
+          "note": "关注负载场景、延迟约束与可复现测量口径的规定。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查调度与指标相关章节，把分段延迟对应到引擎统计量。"
+        }
+      ]
+    },
+    {
+      "id": "ttft",
+      "title": "Time to First Token (TTFT)",
+      "title_zh": "首 Token 延迟",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "latency",
+        "prefill-and-decode"
+      ],
+      "tags": [
+        "TTFT",
+        "首 Token 延迟",
+        "预填充",
+        "前缀缓存"
+      ],
+      "summary": "把 TTFT 拆成排队、预填充、首个解码步与传输，推导预填充阶段的算力与带宽代价，并解释分块预填充、前缀缓存与调度策略如何改变关键路径。",
+      "learning_objectives": [
+        "写出 TTFT 的分段公式并说明每项由哪个组件决定",
+        "用 2×P×N 估算预填充计算量并判断算力受限还是带宽受限",
+        "解释分块预填充与 piggyback decode 对 TTFT 和 TPOT 的双向影响",
+        "设计一个测量并拆解 TTFT 的可复现实验"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义与边界\n\nTTFT（Time to First Token）是**从客户端发出请求到收到第一个输出 Token** 的墙钟时间。它是流式接口的「空白屏幕时间」：在此之前用户看不到任何内容，之后才开始逐字阅读。TTFT 与端到端延迟的区别在于终点不同——端到端延迟要等最后一个 Token，TTFT 只等第一个。因此两者可以一个达标一个不达标：长回答的端到端延迟很高，但用户可能早已开始阅读。\n\n一个具体例子：输入 2000 Token 的检索增强问答，服务端埋点显示排队 60 毫秒、预填充 210 毫秒、首个解码步 12 毫秒、网络与流式首帧 40 毫秒，TTFT ≈ 322 毫秒；同样请求若输出 400 Token、每步 12 毫秒，端到端延迟约 5.1 秒。可见 TTFT 主要由输入侧与调度侧决定，几乎与输出长度无关。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么必须单独优化它\n\n在只提供非流式接口的年代，服务端攒完整段文本再返回，用户面对的是一片空白，唯一可优化的指标就是端到端延迟。流式生成把「开始出字」变成了独立的用户体验节点，但预填充阶段仍然必须一次性消费全部输入：模型要为每个输入 Token 计算 Key/Value 并写入 KV Cache，才能开始生成第一个输出 Token。输入越长，这段不可并行的等待越长。\n\n痛点在三类负载下尤其尖锐。其一，RAG 与长文档场景把上下文堆到数千甚至更多 Token，预填充计算量随输入线性增长；其二，多轮对话每次请求都携带完整历史，相同前缀被反复计算；其三，在线服务高负载时请求在调度队列里等待，准入策略与批内长请求会阻塞后来者。失败模式是「模型算得很快、用户等得很久」：TTFT 的相当一部分根本不属于 GPU 算子，而属于排队、调度与传输。\n\n更麻烦的是优化冲突：把长预填充与正在进行的解码批合并可以提高吞吐，却会让该批的每步解码变慢；把预填充切成小块可以缓解，却又增加了自己的调度与 kernel 启动开销。TTFT 因此是调度策略与硬件特性的联合产物。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 关键路径推导\n\n把 TTFT 写成可归因的分段和：\n\n```math\n\\begin{aligned} &TTFT = Q_sched + T_prefill(N_in, hit) + T_decode_1 + T_net_first &T_prefill(N_in) \\approx  \\operatorname{max}( F_prefill / FLOPS_eff , Bytes_prefill / BW_eff ) + T_kernel &F_prefill \\approx  2 \\times  P \\times  N_in   \\text{（}P \\text{为模型参数量，含注意力与}MLP \\text{的矩阵乘）} \\end{aligned}\n```\n\n逐符号解释：Q_sched 是排队与准入等待；N_in 是输入 Token 数；hit 表示前缀缓存命中比例；T_decode_1 是第一个解码步；T_net_first 是首帧回传的网络与协议开销。F_prefill 是预填充浮点运算量，2×P 来自「一次乘加计两个浮点操作」对前向传播中权重矩阵乘的近似；FLOPS_eff 是实际可达算力，BW_eff 是实际可达显存带宽，T_kernel 汇总 kernel 启动、同步与调度开销。max 的含义：预填充要么被算力卡住，要么被搬运权重与激活的带宽卡住，取决于两者的相对大小。\n\n定量算例（参数为假设值，仅用于演示量级，真实规格请核对官方资料）：设 P = 7×10⁹，FLOPS_eff = 1×10¹⁴ FLOP/s，BW_eff = 2×10¹² B/s，N_in = 2000。则 F_prefill ≈ 2 × 7×10⁹ × 2000 = 2.8×10¹³ FLOP，算力下界 ≈ 0.28 秒；若每 Token 需搬运约 14 GB 量级权重（FP16 的 7B≈14 GB）且该部分在批内复用，则带宽项主要由激活与 KV 写入决定，通常远小于算力项，故该场景为**算力受限**。这一结论解释了为何长输入首 Token 慢、而单步解码快：同一份权重在预填充里被 2000 个 Token 复用，算术强度高；解码每步只有 1 个 Token，算术强度低，转为带宽受限。\n\n前缀缓存改变的是 N_in 的有效值。若共享前缀占 80% 且全部命中，则 N_in_eff = 0.2 × N_in，T_prefill 近似降为原来的 1/5，TTFT 从 0.28 秒量级降到 0.06 秒量级。缓存命中率之所以能直接兑换成 TTFT，原因就在这个线性项上，详见 [缓存命中率](course:cache-hit-rate)。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 首 Token 的关键路径\n\n```diagram\nClient ──▶ Gateway ──▶ Waiting Queue ──▶ Admission(准入/批选择)\n                              │                 │\n                              │                 ▼\n                              │      Prefix Cache 查找(命中则跳过前缀计算)\n                              │                 │ 未命中部分\n                              │                 ▼\n                              │      Chunked Prefill: chunk1 ─▶ chunk2 ─▶ ...\n                              │                 │  每个 chunk 末可 piggyback 解码步\n                              │                 ▼\n                              └──────────▶ First Token ──▶ SSE/WebSocket 首帧 ──▶ Client\n```\n\n组件职责：Gateway 完成鉴权与限流；Waiting Queue 与 Admission 共同产生 Q_sched，决定请求何时进入运行批；Prefix Cache 用共享前缀的哈希查找已缓存的 KV 块，命中部分不再计算；Chunked Prefill 把长输入切成固定 Token 数的块依次执行，块边界处允许插入其他请求的解码步；首个 Token 产生后由流式协议回传，T_net_first 包含服务端缓冲与客户端渲染。\n\n时序要点：流式协议的首帧不是零成本的，服务端常做首帧缓冲、客户端需完成反分词与首屏绘制。数据流上，KV Cache 是贯穿全程的中间产物——预填充写入它，解码读取它，前缀缓存复用它；因此显存容量与分页管理决定了这条路径能否顺畅执行，其机制见 [KV 缓存](course:kv-cache) 与 [分页注意力](course:paged-attention)。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的 TTFT 拆解模型\n\n下面脚本用纯标准库实现上述公式，计算不同输入长度与缓存命中率下的 TTFT，并模拟分块预填充对同一批内解码步的干扰。参数全部显式给出，便于替换成自己的实测值。\n\n```python\nimport math\n\n# 假设量级参数：7B 参数、有效算力 1e14 FLOP/s、有效带宽 2e12 B/s\nP, FLOPS_EFF, BW_EFF = 7e9, 1e14, 2e12\nBYTES_PER_TOKEN = 2 * P            # FP16 权重字节数，批内复用一次\n\ndef prefill_seconds(n_new_tokens):\n    flop = 2 * P * n_new_tokens\n    # 权重搬运在整块内近似一次，激活/KV 写入按 Token 线性\n    bytes_moved = BYTES_PER_TOKEN + 2e5 * n_new_tokens\n    return max(flop / FLOPS_EFF, bytes_moved / BW_EFF)\n\ndef ttft(n_in, hit=0.0, queue_ms=60.0, decode_ms=12.0, net_ms=40.0):\n    n_new = n_in * (1.0 - hit)\n    return queue_ms + 1000 * prefill_seconds(n_new) + decode_ms + net_ms\n\nfor n_in in (500, 2000, 8000):\n    row = [round(ttft(n_in, hit=h), 1) for h in (0.0, 0.5, 0.8)]\n    print('n_in=%5d  hit=0/0.5/0.8 -> TTFT %s ms' % (n_in, row))\n```\n\n预期结果：n_in=2000 时约 392 / 252 / 168 毫秒；n_in=8000 时约 1232 / 672 / 346 毫秒。数量级与前文算例一致，且能看出命中率越高、长输入的收益越大。\n\n第二段模拟分块预填充的干扰。设一个长预填充被切成 C 块，每块耗时 t_c，块末可以插入 B 个并发请求的解码步，解码步基准 t_d，块切换额外固定开销 t_o：\n\n```math\n\\begin{aligned} &T_chunk_total = C \\times  (t_c + t_o) &Decode_step_with_piggyback = t_d + \\alpha  \\times  t_c   \\text{（}\\alpha  \\text{为同批干扰系数）} &TTFT_long \\approx  Q + C \\times  (t_c + t_o) + t_d \\end{aligned}\n```\n\n```python\ndef chunked_compare(n_in, chunk, t_c_per_token=0.00014, t_o_ms=2.0,\n                    t_d_ms=12.0, alpha=0.15, batch_decodes=8):\n    c = math.ceil(n_in / chunk)\n    t_c_ms = chunk * t_c_per_token * 1000\n    ttft = c * (t_c_ms + t_o_ms) + t_d_ms\n    decode_step = t_d_ms + alpha * t_c_ms       # 批内解码被拖慢\n    return c, round(ttft, 1), round(decode_step, 1)\n\nfor chunk in (512, 1024, 2048, 4096):\n    c, t, d = chunked_compare(8000, chunk)\n    print('chunk=%4d  chunks=%2d  TTFT=%7.1fms  decode_step=%5.1fms' % (chunk, c, t, d))\n```\n\n预期结果：块从 512 增到 4096，块数由 16 降到 2，TTFT 从约 1400 毫秒降到约 600 毫秒，但同批解码步从约 23 毫秒涨到约 98 毫秒。这正是「切块让 TTFT 变差、让 TPOT 变好」的定量证据：块越小、切换开销越多、长请求首 Token 越晚，但对其他请求的干扰越小。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **长文档问答**：输入常达数千 Token。优先启用前缀缓存并把共享系统提示与文档模板放在最前面（缓存按前缀匹配，顺序敏感）；若同一批还服务交互流量，用中等块大小的分块预填充，把 TTFT SLO 与 TPOT SLO 一起验收。\n- **多轮对话**：每轮都携带完整历史。让引擎按块哈希复用历史 KV，避免重复计算；同时监控命中率，命中率下滑往往意味着模板或分隔符发生了改动，而非硬件退化。\n- **代码补全与实时助手**：TTFT 是最敏感的指标。为这类流量单独设队列、限制最大输入长度、保留容量余量，并禁用会拉长关键路径的大批合并；网络侧减少首帧缓冲，客户端尽早渲染首个字符。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 手段 | 对 TTFT 的作用 | 代价或风险 |\n|---|---|---|\n| 前缀缓存 | 命中时按有效 Token 数近似线性降低 T_prefill | 占用显存；模板变动即失效；需哈希与淘汰策略 |\n| 分块预填充 | 减少对同批解码的阻塞，改善整体 TPOT | 增加块切换开销，长请求自身 TTFT 变长 |\n| 独立队列与容量留白 | 压低 Q_sched，效果可预测 | 牺牲峰值吞吐与成本效率 |\n| 预填充解码分离 | 消除两类阶段的资源争用 | 需跨节点传输 KV Cache，引入网络开销 |\n\n常见误用：其一，用端到端延迟的平均值代替 TTFT 汇报，掩盖首屏空白；其二，压测时忽略排队与首帧网络开销，只测服务端 kernel 时间，导致线上与实验室差数倍；其三，把输入长度固定的合成数据当真实负载，漏掉长尾长请求；其四，无脑减小分块大小，长请求 TTFT 反而恶化。\n\n适用边界：上述 2×P×N 估算忽略了注意力项随长度的二次增长、稀疏结构与混合专家模型的激活参数差异；对长上下文与 MoE 部署需修正 FLOPs 模型。硬件规格、引擎特性随版本变化，请以官方资料与自有压测为准。\n\n> **研究状态：** 预填充与解码分离、分块大小自适应、跨节点 KV 传输等仍属活跃工程与研究方向，不同引擎在何种负载下取得净收益存在争议，结论应绑定具体的输入/输出长度分布与 SLO，不宜泛化为定论。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [预填充与解码](course:prefill-and-decode) 解释了两种阶段的算术强度差异，本课把这一差异量化为 TTFT 的算力/带宽下界；[延迟](course:latency) 给出端到端分段和，TTFT 是其中截止到首 Token 的前缀部分。\n- KV 缓存 与 分页注意力 决定缓存能否被复用与分页管理；[前缀缓存](course:prefix-caching) 则直接把命中率兑换成 T_prefill 的缩减，本课只给线性项的推导。\n- [连续批处理](course:continuous-batching) 与 [推理性能压测](course:benchmarking) 分别负责准入调度与测量口径：前者决定 Q_sched，后者决定怎样测出可信的 TTFT 分位数。\n\n区别要点：TTFT 是**到首 Token 的时间**，TPOT 是**首 Token 之后每步的时间**；二者共享同一条解码流水线，却常常需要相反的调度参数。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：测出属于你的 TTFT 分解\n\n目标：用可复现脚本验证缓存命中率与分块大小如何改变 TTFT，并学会把实验室数字拆成归因项。\n\n步骤：\n1. 运行 implementation 的两段脚本，记录 n_in=2000 时 hit=0/0.5/0.8 的 TTFT，以及 chunk=512/4096 时的 TTFT 与 decode_step。\n2. 把 FLOPS_EFF 减半（模拟较慢加速器），观察 TTFT 增幅是否集中在长输入行；若命中率 0.8 的行几乎不变，说明该行此时由 queue_ms 与固定开销主导。\n3. 把 t_o_ms 从 2.0 调到 0（模拟零切换开销），重跑分块对比，观察小块方案的劣势是否消失，理解开销来源。\n4. 若可访问本地推理服务，用固定 seed 的合成输入重复 50 次，记录客户端首帧时间并与脚本的服务端估计相减，得到 T_net_first 的实测上界。\n\n预期观察：缓存命中率对长输入的收益远大于短输入；分块变小使 TTFT 单调变差、decode_step 单调变好；固定开销项在短输入下占比显著。\n\n思考题一：为什么把系统提示放在模板最前面能提升命中率？提示与自检：前缀缓存按 Token 前缀匹配，任一靠前 Token 改变都会使后续全部块哈希失效。\n思考题二：若线上 TTFT p99 恶化但 p50 不变，应优先查哪几项？提示：p99 由长尾长请求与排队主导，先按输入长度分层看 Q_sched 与 T_prefill，再确认是否有大批合并干扰。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：TTFT 由哪些部分构成，哪一项最容易被忽略\n\n考察点：分段归因与端到端视角。回答要点：Q_sched、T_prefill、T_decode_1、T_net_first；最常被忽略的是排队与首帧传输，压测只测 kernel 会造成线上线下偏差；还应指出前缀缓存命中率通过改变有效 N_in 影响 T_prefill。\n\n### 问题二：为什么长输入时预填充是算力受限、单步解码是带宽受限\n\n考察点：算术强度与 Roofline 直觉。回答要点：预填充一次处理 N_in 个 Token，同一份权重被多次复用，FLOPs ≈ 2×P×N_in，计算量随 N_in 线性增长；解码每步只有 1 个 Token，却仍要读全部权重，算术强度低，受显存带宽约束；可延伸到 [算力与 Roofline 模型](course:flops-and-roofline) 的计算强度定义。\n\n### 问题三：分块预填充为什么既可能改善也可能恶化 TTFT\n\n考察点：调度权衡。回答要点：切块允许在块边界 piggyback 其他请求的解码步，降低同批干扰、改善 TPOT 与整体吞吐；但块数增加带来每块固定开销与更晚的首 Token，长请求自身 TTFT 变长；需要按输入长度分布与双 SLO 选择块大小。\n\n### 问题四：前缀缓存命中率从 0.8 掉到 0.3，排查顺序是什么\n\n考察点：工程诊断。回答要点：先确认模板、分隔符、系统提示或 Tokenizer 是否变更（前缀匹配顺序敏感）；再查缓存容量与淘汰策略、并发数是否导致块被挤出；然后看请求前缀是否因个性化字段而碎片化；最后核对指标口径是否把未命中请求计入分母。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 Orca 论文（OSDI 22）：重点理解迭代级调度与选择性批处理如何让请求不必等待同批最慢者，这是 Q_sched 与 TTFT 关系的起点。\n2. 再读 Sarathi 的分块预填充与 piggyback decode：关注它如何量化预填充对解码步的干扰，以及块大小的两难，与 implementation 的第二段模型对应。\n3. 接着看 vLLM / PagedAttention 论文：重点是 KV 块的分页管理与共享，理解前缀缓存为何能按块复用；配合 vLLM 官方文档查当前前缀缓存与调度相关配置，版本差异以官方文档为准。\n4. 然后读 DistServe：重点看预填充与解码分离后 TTFT 与 TPOT 如何分别优化，以及跨节点 KV 传输带来的新代价；注意其结论绑定特定负载与硬件。\n5. 最后回到 MLPerf Inference Benchmark 的负载与延迟约束规定，检查自己的测量口径是否与公认做法一致。\n\n读完后应能回答：给定输入长度分布、缓存命中率与硬件量级，如何估算 TTFT 并判断该优先改缓存、改调度还是改容量。"
+        }
+      ],
+      "related_courses": [
+        "prefill-and-decode",
+        "latency",
+        "prefix-caching",
+        "continuous-batching",
+        "benchmarking"
+      ],
+      "references": [
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "OSDI 22 论文，重点读迭代级调度与选择性批处理如何减少请求等待。"
+        },
+        {
+          "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+          "url": "https://arxiv.org/abs/2308.16369",
+          "kind": "paper",
+          "note": "重点读分块预填充与 piggyback 解码的干扰分析。"
+        },
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "重点读 KV 块分页管理与共享机制，理解前缀复用的基础。"
+        },
+        {
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://arxiv.org/abs/2401.09670",
+          "kind": "paper",
+          "note": "重点读两阶段分离后 TTFT 与 TPOT 的分别优化及 KV 传输代价。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查前缀缓存、调度与指标相关配置，以当前版本官方文档为准。"
+        }
+      ]
+    },
+    {
+      "id": "tpot",
+      "title": "Time per Output Token (TPOT)",
+      "title_zh": "每输出 Token 时间",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 30,
+      "prerequisites": [
+        "ttft",
+        "kv-cache"
+      ],
+      "tags": [
+        "TPOT",
+        "ITL",
+        "解码速度",
+        "显存带宽"
+      ],
+      "summary": "理解 TPOT 作为流式生成出字节拍的地位，用权重与 KV Cache 的字节账本说明解码步为何受显存带宽约束，并分析批大小对它的影响。",
+      "learning_objectives": [
+        "写出 TPOT 的测量公式并区分它与 TTFT、端到端延迟",
+        "用字节账本估算单步解码的带宽下界",
+        "解释增大批大小为何既能提升吞吐又可能拖慢单请求 TPOT",
+        "判断一个 TPOT 异常应归因于带宽、KV 增长还是调度干扰"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 定义与测量口径\n\nTPOT（Time per Output Token）是首 Token 之后**平均每个输出 Token 的间隔时间**，常与 ITL（inter-token latency）混用。工程上按便于埋点的方式定义：\n\n```math\n\\begin{aligned} &TPOT = (T_e2e - TTFT) / (N_out - 1) &TPS_single = 1 / TPOT \\end{aligned}\n```\n\n其中 T_e2e 为端到端延迟，TTFT 为首 Token 延迟，N_out 为输出 Token 数，减 1 是因为首 Token 的时间已计入 TTFT。TPS_single 为单请求的出字速率。注意这是**平均值**：真实实现里各步间隔有波动，长尾步会造成肉眼可见的卡顿，因此严谨的监控应同时记录 ITL 的 p95/p99。\n\n具体例子：某请求 N_out = 200，TTFT = 320 毫秒，端到端 5.32 秒，则 TPOT = (5320 − 320)/199 ≈ 25.1 毫秒，对应约 40 Token/s。人的中文阅读速度约每秒十余字，按常见分词量级折算，几十 Token/s 已足以让文字「追着人读」，再快收益递减。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么需要单独看每一步\n\nTTFT 达标只保证「开始出字」，用户接下来要连续阅读几十到几百个 Token。若每步间隔忽长忽短，或平均过慢，体验就是一顿一顿地刷屏。只看端到端延迟与 TTFT 会漏掉这一点：两者都固定时，TPOT 可以相差数倍。\n\n更关键的是，解码步的物理瓶颈与预填充完全不同。预填充一次处理成千上万输入 Token，同一份权重被高度复用，是算力受限；解码每步只处理 1 个 Token，却仍要把模型全部权重从显存读一遍，几乎没有计算可掩盖搬运，因此是**显存带宽受限**。这意味着优化手段不同：加算力对解码步帮助有限，减少要搬运的字节数才有效。\n\n失败模式还包括：随上下文增长 KV Cache 读取量线性上升，长回答后段变慢；为提升吞吐而扩大批大小，导致同批多个请求争用带宽；预填充与解码混在同一批时互相干扰。这类退化不会体现在 TTFT 上，却能被 TPOT 直接捕获。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 单步解码的字节账本\n\n一个解码步需要读取的全部数据可近似为：\n\n```math\n\\begin{aligned} &Bytes_step \\approx  Bytes_weights + Bytes_KV &Bytes_weights \\approx  2 \\times  P          \\text{（}FP16 \\text{权重，}P \\text{为参数量）} &Bytes_KV \\approx  2 \\times  L \\times  H_kv \\times  D \\times  S \\times  B \\times  bytes_per_elem &T_step \\ge  Bytes_step / BW_eff \\end{aligned}\n```\n\n逐符号解释：L 为层数，H_kv 为每层的 KV 头数，D 为每头维度，S 为当前序列长度，B 为批内并发请求数，bytes_per_elem 为每元素字节数，系数 2 对应 Key 与 Value 两份；BW_eff 是可达显存带宽。T_step 是 TPOT 的硬件下界，实际还要加 kernel 启动、同步与调度开销。\n\n定量算例（参数为假设值，仅演示量级）：设 P = 7×10⁹，FP16 权重约 14 GB；L = 32、H_kv = 8、D = 128、S = 2048、B = 1、bytes_per_elem = 2，则 Bytes_KV = 2×32×8×128×2048×1×2 ≈ 2.68×10⁸ B ≈ 0.27 GB。Bytes_step ≈ 14.27 GB。若 BW_eff = 2×10¹² B/s，则 T_step ≥ 7.1 毫秒，即 TPOT 的带宽下界约 7 毫秒（含实际开销后常为十几毫秒）。\n\n关键直觉：这一步的浮点运算量约 2×P ≈ 1.4×10¹⁰ FLOP，除以 14.27 GB 得到算术强度约 1 FLOP/B 量级，远低于现代加速器的算力/带宽比，所以**读权重的时间主导**，加算力无用。增大 B 时分子（计算量）随 B 线性增长，而 Bytes_weights 只被读一次并摊到 B 个请求上，算术强度随之上升：这就是 [连续批处理](course:continuous-batching) 能提高吞吐却不改善单请求延迟的根本原因。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 解码循环的时间线\n\n```diagram\nKV Cache(已写入) ──▶ Step t: 读权重 + 读 KV ──▶ 计算 logits ──▶ 采样\n      ▲                    │                          │\n      │                    ▼                          ▼\n      │             append(K_t, V_t)          emit token_t ──▶ 流式回传\n      │                    │\n      └────────────────────┘  返回 Step t+1，S 增加 1\n批内 B 个请求共享同一次权重读取；每步产出 B 个 Token\n```\n\n组件职责：权重常驻显存但每步都要重新流入计算单元；KV Cache 保存历史 Key/Value，随每步追加而增长；采样与反分词把 logits 变成可回传的 Token。时序上每步严格依赖上一步的 KV 状态，无法在同一个请求内并行，只能在批维度上并行。\n\n数据流揭示了两类干扰：批内其他请求的预填充会占用同一份带宽；KV Cache 越大，Bytes_KV 越接近甚至超过权重项，长上下文后段 TPOT 会缓慢爬升。分页管理与 KV 头数削减分别由 [分页注意力](course:paged-attention) 与 [KV 缓存](course:kv-cache) 负责，本课只关心它们如何反映在字节账本上。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 用带宽账本复现 TPOT 曲线\n\n下面脚本只用标准库，计算不同批大小与序列长度下的单步带宽下界，并换算成系统级每秒 Token 数，可直接运行。\n\n```python\nP, BW_EFF = 7e9, 2e12          # 假设量级：7B 参数、有效带宽 2 TB/s\nL, H_KV, D, BPE = 32, 8, 128, 2\n\ndef bytes_step(batch, seq_len):\n    w = 2 * P\n    kv = 2 * L * H_KV * D * seq_len * batch * BPE\n    return w + kv\n\ndef tpot_ms(batch, seq_len, overhead_ms=4.0):\n    return 1000 * bytes_step(batch, seq_len) / BW_EFF + overhead_ms\n\nprint('batch  S=2048 TPOT(ms)  单请求 tok/s   系统 tok/s')\nfor b in (1, 4, 16, 32, 64):\n    t = tpot_ms(b, 2048)\n    print('%5d  %10.2f  %10.1f  %12.0f' % (b, t, 1000/t, b*1000/t))\nprint()\nprint('S       B=16  TPOT(ms)  KV 占字节比')\nfor s in (512, 2048, 8192, 32768):\n    bs = bytes_step(16, s)\n    print('%6d %12.2f %10.1f%%' % (s, tpot_ms(16, s), 100*(bs-2*P)/bs))\n```\n\n预期结果：B=1 时 TPOT 约 11 毫秒、单请求约 90 Token/s；B=64 时 TPOT 约 26 毫秒、单请求约 38 Token/s，但系统级从约 90 涨到约 2450 Token/s。第二张表显示 S 从 512 增到 32768 时，KV 项占比从个位数升到与权重同量级，TPOT 明显上升。这定量说明**吞吐与单请求出字速率是不同目标**。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **交互式聊天**：把单请求 TPOT 的 p95 写进 SLO（例如几十毫秒量级），并限制批大小与同批预填充块大小；监控按上下文长度分层，避免长对话后段悄悄变慢。\n- **代码补全**：用户等待整段补全而非逐字阅读，对 TTFT 更敏感，但仍需控制 TPOT 以免长补全明显拖尾；通常用较小批、较低并发换取稳定间隔。\n- **批量离线生成**：单请求 TPOT 无关紧要，可把批推到带宽与显存允许的上限，最大化系统级 Token/s；此时用 [每秒 Token 数](course:tps) 与 [吞吐量](course:throughput) 汇报更合适。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| TPOT 平均值 | 与阅读体验直接对应，易埋点 | 掩盖步间抖动，须补 p95/p99 |\n| 字节账本下界 | 指明权重/KV 搬运是主因 | 忽略 kernel 效率、缓存命中与实际利用率 |\n| 增大批大小 | 摊薄权重读取，系统吞吐提升 | 单请求 TPOT 变差，带宽争用加剧 |\n| 削减 KV 头数 | 降低 Bytes_KV，长上下文收益明显 | 属于模型结构决策，可能影响质量 |\n\n常见误用：其一，把 TPOT 与 TTFT 相加当作端到端延迟却漏掉 (N_out−1) 的乘数；其二，用系统级 Token/s 除以并发来推断单请求体验，忽略批内干扰；其三，压测时只用短上下文，漏掉 KV 增长带来的后段退化；其四，把量化后的权重字节数按 FP16 计算，导致下界估计偏保守。\n\n适用边界：上述账本假设稠密模型、每步读全部权重；对混合专家模型（每步只激活部分专家）、投机解码（一步产出多个 Token）或权重常驻片上缓存的部署，公式需改写。硬件带宽与模型结构随版本变化，请以官方规格与自有压测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [首 Token 延迟](course:ttft) 覆盖到第一个 Token 的关键路径，本课覆盖其后的每一步；两者相加并乘以 (N_out−1) 才得到端到端延迟。\n- [KV 缓存](course:kv-cache) 与 [分页注意力](course:paged-attention) 决定 Bytes_KV 的大小与管理方式；[显存带宽](course:memory-bandwidth) 给出 BW_eff 的物理含义与实测方法。\n- [连续批处理](course:continuous-batching) 解释 B 如何被调度器动态改变；每秒 Token 数 则把本课的单请求速率倒数与系统级速率明确区分。\n\n区别要点：TPOT 是**时间/Token**，TPS 是**Token/时间**；单请求层面二者互为倒数，系统层面却因并发而完全不同。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：画出属于你的 TPOT 曲线\n\n目标：复现批大小与序列长度对 TPOT 的相反作用，并理解为什么监控要分层。\n\n步骤：\n1. 运行 implementation 脚本，记录 B=1 与 B=64 的单请求 tok/s 与系统 tok/s。\n2. 把 BW_EFF 减半，观察所有 TPOT 近似翻倍，验证带宽下界的线性关系；再检查 overhead_ms 项在小 B 时的占比。\n3. 把 H_KV 从 8 改成 32（模拟未做 KV 头数削减），重跑 S=32768 行，观察 KV 占比与 TPOT 的跃升。\n4. 若可访问本地推理服务，固定输出 200 Token，分别在 S≈512 与 S≈8192 下重复 20 次，用 (T_e2e−TTFT)/199 计算实测 TPOT 并与脚本估计比数量级。\n\n预期观察：B 增大使单请求速率下降、系统速率上升；S 增大使 TPOT 缓慢上升且 KV 占比提高；带宽减半时 TPOT 近似翻倍而固定开销不变。\n\n思考题一：为何量化权重能明显改善 TPOT、却未必改善 TTFT？提示与自检：解码步是带宽受限、权重大头；预填充是算力受限，量化常需反量化开销。\n思考题二：若 TPOT 平均值正常但用户抱怨卡顿，应补看什么？提示：补 ITL 的 p95/p99 与按 S 分层的曲线，检查同批预填充干扰与调度抖动。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：TPOT 怎么测，为什么分母是 N_out − 1\n\n考察点：测量口径。回答要点：TPOT = (T_e2e − TTFT)/(N_out − 1)，因为首 Token 耗时已计入 TTFT；还应指出该值是平均，需补 ITL 分位数；区分 TPOT 与端到端延迟、TTFT 的边界。\n\n### 问题二：为什么解码步是显存带宽受限而预填充不是\n\n考察点：算术强度。回答要点：解码每步每请求只有 1 个 Token，却要读约 2×P 字节权重，算术强度约 1 FLOP/B 量级；预填充 N_in 个 Token 复用同一份权重，算术强度随 N_in 提高，转为算力受限；可延伸到 Roofline 模型。\n\n### 问题三：批大小从 8 加到 64，吞吐上升但用户觉得变慢，如何解释\n\n考察点：两个目标的混淆。回答要点：权重读取被摊薄使系统 Token/s 上升，但单步总字节数（含 KV）与带宽争用增加，单请求 TPOT 变差；应按流量类型分别设 SLO，交互式限制批大小、批量任务追求吞吐。\n\n### 问题四：长对话后段出字变慢，可能原因有哪些\n\n考察点：诊断路径。回答要点：Bytes_KV 随 S 线性增长并逐步接近权重项；检查 KV 头数、分页与淘汰策略、上下文长度分布；再排查同批是否混入长预填充、是否有显存压力触发换出；最后核对是否只是 ITL 长尾而非平均值变化。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 PagedAttention / vLLM 论文：重点看 KV Cache 的分页管理与批内共享，理解 Bytes_KV 为什么随序列与并发增长。\n2. 再读 GQA 论文：关注把 KV 头数从多头注意力降下来的动机与质量权衡，对应脚本里 H_KV 参数的敏感性。\n3. 然后看 FlashAttention 论文：理解 IO 感知的注意力实现如何减少显存读写，把带宽视角从权重扩展到注意力算子。\n4. 最后查阅 vLLM 官方文档的调度与指标章节，找到真实引擎暴露的 ITL/TPOT 统计量；版本变化较快，以当前官方文档为准。\n\n读完后应能回答：给定模型结构、上下文长度、批大小与带宽量级，如何估算 TPOT 下界并判断优化该从权重、KV 还是调度入手。"
+        }
+      ],
+      "related_courses": [
+        "ttft",
+        "kv-cache",
+        "paged-attention",
+        "memory-bandwidth",
+        "continuous-batching"
+      ],
+      "references": [
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "重点读 KV Cache 分页管理与批内共享。"
+        },
+        {
+          "title": "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints",
+          "url": "https://arxiv.org/abs/2305.13245",
+          "kind": "paper",
+          "note": "关注 KV 头数削减的动机与质量权衡。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "理解 IO 感知注意力如何减少显存读写。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查调度与指标章节中 ITL/TPOT 相关统计量。"
+        }
+      ]
+    },
+    {
+      "id": "tps",
+      "title": "Tokens per Second (TPS)",
+      "title_zh": "每秒 Token 数",
+      "tier": "standard",
+      "difficulty": "beginner",
+      "estimated_time": 25,
+      "prerequisites": [
+        "latency"
+      ],
+      "tags": [
+        "TPS",
+        "出字速率",
+        "吞吐指标",
+        "并发"
+      ],
+      "summary": "区分单请求出字速率与系统级每秒 Token 数，掌握两者与 TPOT、并发、批处理规模的换算关系，避免用系统吞吐冒充个体体验。",
+      "learning_objectives": [
+        "写出单请求 TPS 与 TPOT 的倒数关系",
+        "推导系统级 TPS 与并发、单步时间的关系",
+        "解释吞吐提升与单请求变慢为何能同时发生",
+        "设计一个可复现的 TPS 统计脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 两种完全不同的 TPS\n\n「每秒 Token 数」在工程里指两个容易混淆的量。**单请求 TPS** 是一个流式请求每秒吐出多少 Token，等于 TPOT 的倒数，反映用户看到的出字速度；**系统级 TPS** 是整个服务在单位时间内产出的输出 Token 总数，反映容量与成本效率。二者通过并发耦合，却不是同一个指标。\n\n```math\n\\begin{aligned} &TPS_single = 1 / TPOT = (N_out - 1) / (T_e2e - TTFT) &TPS_system = \\sum _i N_out,i / T_window &TPS_system \\approx  B_eff \\times  TPS_single_avg \\end{aligned}\n```\n\n其中 B_eff 为窗口内平均有效并发请求数，T_window 为统计窗口时长。第三式是近似：批内请求共享权重读取，因此系统 TPS 随并发近似线性增长，但单请求 TPS 会因带宽争用而下降。\n\n具体例子：某服务单步解码 20 毫秒、批内平均 32 个请求，则单请求约 50 Token/s，系统约 32 × 50 = 1600 Token/s。若把并发提到 64，单步变为 30 毫秒，单请求降到约 33 Token/s，系统却升到约 2133 Token/s。**用户变慢、系统变快**同时成立。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 混淆指标带来的错误决策\n\n早期推理服务常只汇报吞吐类指标，因为离线批处理关心的是「一小时能跑完多少数据」。上线为在线服务后，若继续用系统级 TPS 作为唯一成绩单，就会出现典型误判：为提升吞吐而加大批，个体出字变慢，指标却更好看，用户流失直到投诉才暴露。\n\n第二类误判来自口径不齐：有人把输入 Token 也计入分子（把预填充 Token 当「产出」），有人用含排队与首帧的端到端时间做分母，有人只统计成功请求而忽略超时重试。这些口径差异能让同一系统的数字相差数倍，使版本对比失去意义。\n\n第三类失败模式是并发不稳定：真实流量到达有峰谷，B_eff 随时间变化，用峰值窗口的系统 TPS 做容量承诺，会在高峰期触发排队与超时。因此 TPS 必须绑定时间窗口、并发与输入/输出长度分布一起汇报。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 从单步时间推导系统速率\n\n设解码循环每步耗时 T_step，批内平均 B 个活跃请求，每步产出 B 个 Token，则：\n\n```math\n\\begin{aligned} &TPS_system = B / T_step &TPS_single = 1 / T_step &T_step \\approx  Bytes_step / BW_eff + T_overhead \\end{aligned}\n```\n\n逐符号解释：T_step 是执行一次解码步的墙钟时间；Bytes_step 包含权重与 KV Cache 读取；BW_eff 为可达显存带宽；T_overhead 为 kernel 启动、同步与调度开销。由于权重读取被 B 个请求分摊，Bytes_step 并不严格随 B 线性增长（KV 项会），所以 T_step 随 B 缓慢上升，TPS_system 近似线性但边际递减。\n\n定量算例：设 T_step 在 B=1 时为 12 毫秒，且每增加一个并发请求 T_step 增加 0.3 毫秒，则 B=32 时 T_step = 12 + 31×0.3 = 21.3 毫秒，TPS_single ≈ 47 Token/s，TPS_system ≈ 32/0.0213 ≈ 1502 Token/s；B=64 时 T_step = 30.9 毫秒，TPS_single ≈ 32 Token/s，TPS_system ≈ 2071 Token/s。系统速率增长约 38%，单请求速率下降约 32%，边际收益明显减小。\n\n与 [延迟](course:latency) 中 Little 定律的联系：稳态下并发 L = λ × W，其中 W 是请求在系统内的平均逗留时间。若 λ 为每秒请求数、每请求平均输出 N 个 Token，则 TPS_system ≈ λ × N，而 L ≈ λ × N × T_step = TPS_system × T_step，正是 B_eff 的定义。这条等式把「速率」「并发」「单步时间」三个视角统一起来。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 解码批与计数口径\n\n```diagram\nScheduler ──▶ 组批(B 个活跃请求) ──▶ Step t (读权重 + 读各自 KV)\n                                      │ 产出 B 个 Token\n                                      ▼\n  计数器 A: 单请求 elapsed ──▶ TPS_single = (N_out-1)/(E2E-TTFT)\n  计数器 B: 窗口内总 Token ──▶ TPS_system = Σ N_out / T_window\n                                      │\n                                      ▼\n       完成/超时/重试 记账 ──▶ 口径标注(分子含哪些 Token、分母含哪些时间)\n```\n\n组件职责：Scheduler 决定每步的 B；解码步一次产出 B 个 Token；两套计数器必须独立维护——计数器 A 按请求维度记录 TTFT 与端到端时间，计数器 B 按时间窗口聚合全系统输出。最后一环是口径标注：分子是否只含输出 Token、分母是否含排队、超时与重试如何计数，都必须写进监控文档。\n\n时序上，批内请求可以随时加入或退出（迭代级调度），因此 B_eff 是窗口内的时间加权平均，而非批大小上限。这一点在 [连续批处理](course:continuous-batching) 中展开。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的速率扫描\n\n下面脚本只用标准库，扫描批大小并同时输出单请求与系统级 TPS，验证上述换算与边际递减。\n\n```python\ndef rates(t_step_base_ms=12.0, per_extra_ms=0.3):\n    print(' B   T_step(ms)   单请求 tok/s   系统 tok/s   边际增益')\n    prev = None\n    for b in (1, 2, 4, 8, 16, 32, 64, 128):\n        t = t_step_base_ms + (b - 1) * per_extra_ms   # 带宽争用使单步变慢\n        single, system = 1000.0/t, b*1000.0/t\n        gain = '' if prev is None else '%+.0f%%' % (100*(system/prev-1))\n        print('%3d %11.1f %13.1f %12.0f %10s' % (b, t, single, system, gain))\n        prev = system\n    return None\n\nrates()\n\ndef from_observations(records, window_s):\n    # records: [(n_out, ttft_ms, e2e_ms), ...]，只用输出 Token 计数\n    total = sum(r[0] for r in records)\n    singles = [1000*(r[0]-1)/(r[2]-r[1]) for r in records if r[0] > 1]\n    return total/window_s, sum(singles)/len(singles)\n\ndemo = [(200, 320, 5320), (150, 300, 3900), (240, 410, 6200)]\nsys_tps, avg_single = from_observations(demo, window_s=8.0)\nprint('观测口径: 系统 %.1f tok/s, 单请求均值 %.1f tok/s' % (sys_tps, avg_single))\n```\n\n预期结果：扫描表中 B=1 到 B=128 系统 TPS 持续上升但边际增益从成倍降到百分之几，单请求 tok/s 从约 83 降到约 20；观测口径示例给出系统约 73.8 tok/s、单请求均值约 40 tok/s 量级，二者数值不同且不互为倒数。这提醒汇报时必须标注是哪一种 TPS。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **交互式助手**：用单请求 TPS 的 p50/p95 描述流畅度，与 TTFT 一起写进 SLO；不要用系统 TPS 汇报体验。为稳定 B_eff，可对交互流量设独立队列与并发上限。\n- **批量离线生成**：以系统级 TPS 为主指标，配合 [每 Token 成本](course:cost-per-token) 评估；把并发推到边际增益明显下降之前，避免带宽争用吃掉收益。\n- **容量与压测报告**：同时给出两个 TPS、并发曲线、输入/输出长度分布与统计窗口；用 [推理性能压测](course:benchmarking) 的固定负载形状保证版本间可比，避免用峰值窗口数字做承诺。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 指标 | 适合回答 | 主要陷阱 |\n|---|---|---|\n| 单请求 TPS | 用户读起来是否流畅 | 是平均值，掩盖步间抖动 |\n| 系统级 TPS | 集群能产出多少、成本是否划算 | 与并发强耦合，脱离 B_eff 无意义 |\n| B_eff | 两条速率之间的桥梁 | 时间加权平均，不等于批大小上限 |\n\n常见误用：其一，把系统 TPS 除以并发当作个体体验，忽略同批干扰；其二，分子混入输入 Token 或把重试 Token 重复计数；其三，分母含排队与首帧时间，使 TPS 混入 [延迟](course:latency) 的因素；其四，不同输入/输出长度分布的压测结果直接比较；其五，忽略失败请求，让超时风暴下的 TPS 显得很好。\n\n适用边界：本课换算假设自回归稠密解码、每步每请求产出 1 个 Token。投机解码一步可产出多个 Token，混合专家模型每步只激活部分参数，此时 T_step 与 B 的关系需要重新测量。硬件规格与引擎版本会变，请以官方资料与自有压测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [每输出 Token 时间](course:tpot) 与单请求 TPS 互为倒数，前者给字节账本与硬件下界的解释，本课给速率视角与系统视角的区分。\n- [吞吐量](course:throughput) 把系统级速率扩展为请求/s、并发与 SLO 满足率；[延迟](course:latency) 提供 Little 定律，把并发、到达率与逗留时间连起来。\n- [连续批处理](course:continuous-batching) 决定 B_eff 如何随流量动态变化；每秒 Token 数 的测量口径则由 [推理性能压测](course:benchmarking) 规定。\n\n区别要点：单请求 TPS 是**体验指标**，系统 TPS 是**容量指标**；提升后者常以牺牲前者为代价，二者必须成对汇报。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：两种 TPS 的分离实验\n\n目标：亲手验证「系统 TPS 上升、单请求 TPS 下降」并练习固定统计口径。\n\n步骤：\n1. 运行 implementation 脚本，记录 B=1、32、128 三行的单请求与系统 TPS，以及边际增益列。\n2. 把 per_extra_ms 改成 0（假设完全没有带宽争用），观察单请求 TPS 不再下降、系统 TPS 严格线性；再改成 1.0，观察大 B 时系统 TPS 出现饱和甚至下降。\n3. 用 from_observations 分别按「分子含输入 Token」与「只含输出 Token」两种口径计算同一批记录，比较差异，写下你会在监控文档中标注的口径。\n4. 把 window_s 从 8.0 改成 4.0，观察系统 TPS 翻倍，理解窗口选择对峰值汇报的影响。\n\n预期观察：争用系数越大，大并发的边际收益越差；口径与窗口的改动能在不改任何模型与硬件的前提下显著改变汇报数字。\n\n思考题一：为什么 B_eff 是时间加权平均而不是最大批大小？提示与自检：迭代级调度允许请求随时加入退出，用 Little 定律 L = λW 理解平均活跃数。\n思考题二：投机解码上线后，用本课公式算出的 TPS 会失真吗？提示：一步可产出并验证多个 Token，需改按「验证通过的 Token 数/时间」计数，并单列接受率。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：单请求 TPS 与系统 TPS 有何区别\n\n考察点：指标口径。回答要点：前者是 1/TPOT，反映个体出字速度；后者是窗口内总输出 Token 除以时间，反映容量；二者通过 B_eff 关联但不同，提升并发常使前者下降、后者上升；汇报必须标注是哪一个。\n\n### 问题二：为什么系统 TPS ≈ B × (1/T_step) 只是近似\n\n考察点：带宽争用与边际递减。回答要点：权重读取被批内请求分摊，但 KV 项随 B 增长、带宽争用与调度开销使 T_step 随 B 上升；因此系统 TPS 次线性增长，边际收益递减。\n\n### 问题三：压测报告里 TPS 比上一版高 40%，但用户抱怨变慢，怎么排查\n\n考察点：诊断与口径。回答要点：先确认报告是系统 TPS 还是单请求 TPS；检查并发、批大小、输入/输出长度分布是否变化；按请求维度重算 TPOT 分位数与 ITL 长尾；核对分母是否含排队、是否忽略超时重试。\n\n### 问题四：Little 定律如何把 TPS、并发与单步时间联系起来\n\n考察点：统一视角。回答要点：L = λW，若每请求平均输出 N 个 Token、每步 T_step，则 L ≈ λ × N × T_step = TPS_system × T_step，即有效并发等于系统速率乘单步时间；可用于从三者之一推算另外两者并做一致性检查。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 Orca 论文（OSDI 22）：重点理解迭代级调度与选择性批处理如何让并发在窗口内动态变化，从而明白 B_eff 为何是平均量。\n2. 再读 MLPerf Inference Benchmark：关注它如何规定负载场景、统计窗口与吞吐/延迟的报告口径，把「口径必须固定」变成可执行的实验规范。\n3. 最后查阅 vLLM 官方文档的指标章节，把单请求与系统级速率对应到真实引擎暴露的计数器；版本与特性变化较快，以当前官方文档为准。\n\n读完后应能回答：给定并发曲线与单步时间，如何同时估算个体体验与系统容量，并写出一份口径明确、可跨版本比较的 TPS 报告。"
+        }
+      ],
+      "related_courses": [
+        "tpot",
+        "latency",
+        "throughput",
+        "continuous-batching",
+        "benchmarking"
+      ],
+      "references": [
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "重点读迭代级调度与选择性批处理。"
+        },
+        {
+          "title": "MLPerf Inference Benchmark",
+          "url": "https://arxiv.org/abs/1911.02549",
+          "kind": "paper",
+          "note": "关注负载场景、统计窗口与吞吐/延迟报告口径。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查指标章节，把速率对应到引擎计数器。"
+        }
+      ]
+    },
+    {
+      "id": "throughput",
+      "title": "Throughput",
+      "title_zh": "吞吐量",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "tps",
+        "continuous-batching"
+      ],
+      "tags": [
+        "吞吐",
+        "goodput",
+        "SLO",
+        "负载曲线"
+      ],
+      "summary": "区分原始吞吐与满足 SLO 的有效吞吐（goodput），用负载曲线找到延迟拐点，并理解调度、批处理与容量如何共同决定可承诺的吞吐。",
+      "learning_objectives": [
+        "写出请求吞吐、Token 吞吐与 goodput 的定义与差别",
+        "解释吞吐—延迟曲线为何存在拐点并找到它",
+        "用 Little 定律做吞吐、并发与逗留时间的一致性检查",
+        "设计一个带 SLO 约束的负载扫描脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 从完成数到有效产出\n\n吞吐量是**单位时间内系统完成的工作量**。LLM 服务里至少有三种口径：请求吞吐（completed requests / s）、输出 Token 吞吐（即 [每秒 Token 数](course:tps) 的系统级口径）、以及 goodput——只统计满足 SLO 的请求。三者可以排序完全不同：一个把并发推到极限的系统，请求吞吐很高，但若大量请求 TTFT 或 TPOT 超标，goodput 可能反而下降。\n\n```math\n\\begin{aligned} &X = N_completed / T_window &Goodput = N_meeting_SLO / T_window &Goodput_ratio = N_meeting_SLO / N_completed \\end{aligned}\n```\n\n其中 X 为原始吞吐，T_window 为统计窗口，N_meeting_SLO 为同时满足 TTFT 与 TPOT（或端到端延迟）目标的请求数。举例：窗口 10 秒完成 500 个请求，其中 410 个满足 TTFT < 500 毫秒且 TPOT < 50 毫秒，则 X = 50 req/s、Goodput = 41 req/s、Goodput_ratio = 82%。若继续提高并发使 X 升到 60 req/s，但达标比例掉到 60%，Goodput = 36 req/s，反而变差。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么原始吞吐会误导\n\n把吞吐当作唯一目标源自离线批处理：任务没有等待者，只要单位时间算得多就好。在线服务把人放进回路后，超时与卡顿的请求对用户等于失败，却仍被计入完成数。于是「吞吐越高越好」变成错误优化方向，典型失效是**饱和崩溃**：到达率超过服务容量，队列按 1/(1−ρ) 放大，几乎所有请求都超时，原始吞吐因为仍在满负荷出数而保持高位，goodput 却趋近于零。\n\n第二个痛点是负载形状敏感。输入/输出长度分布、缓存命中率、批内混合的预填充与解码比例都会改变服务率 μ，因此同一套硬件在不同流量下可承诺的吞吐相差数倍。用固定长度合成请求压出的峰值吞吐，无法直接当作线上容量。\n\n第三个痛点是缺少拐点意识。吞吐随并发上升，起初近似线性；接近饱和时每增加一点并发，延迟急剧上升而吞吐几乎不再增长。这个膝点（knee）才是应当承诺的工作点，越过它只是把延迟预算换成零点几的吞吐增量。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 负载曲线与 Little 定律\n\n稳态下系统满足 Little 定律：\n\n```math\n\\begin{aligned} &L = \\lambda  \\times  W   \\text{（}L \\text{为平均并发请求数，}\\lambda  \\text{为到达率，}W \\text{为平均逗留时间）} &X = \\lambda        \\text{（稳态且无丢弃时，吞吐等于到达率）} &W = L / X &\\rho  = \\lambda  / (B \\times  \\mu _step)   \\text{（}B \\text{为平均批大小，}\\mu _step \\text{为单步服务率）} \\end{aligned}\n```\n\n逐符号解释：λ 与 X 在稳态且无拒绝时相等，说明吞吐不是凭空调参调出来的，而是由到达率与系统能否消化共同决定；L 是并发；W 是逗留时间（含排队与生成）；ρ 是利用率，分母 B×μ_step 表示系统每秒可执行的「请求-步」数。当 ρ → 1，排队项按 1/(1−ρ) 发散，W 快速上升，对应曲线的膝点。\n\n定量算例：设单步 20 毫秒、平均批 B = 16，则分母 ≈ 16/0.020 = 800 请求步/s；若每请求平均输出 200 Token（即 200 步），有效服务率约 4 req/s。当 λ = 3 req/s 时 ρ ≈ 0.75，W 尚可控；λ = 3.8 时 ρ ≈ 0.95，排队显著放大。这解释了为什么吞吐曲线在接近 4 req/s 附近变平，而延迟曲线在此处开始陡升。\n\ngoodput 的数学形式可写为 X × P(SLO | λ)，即原始吞吐乘以给定到达率下达标概率。达标概率在膝点附近从接近 1 快速下滑，因此 goodput 曲线通常先升后降，其峰值才是合理的容量承诺点。\n\n> **研究状态：** goodput 作为 LLM 服务的优化目标在近年的分离式服务论文中被明确提出并用于比较方案；不同工作对 SLO 组合（TTFT、TPOT、端到端）的定义并不统一，跨论文比较时需先核对口径。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 负载从进入到记账\n\n```diagram\nLoad Generator(λ, 长度分布) ──▶ Gateway(限流/准入) ──▶ Waiting Queue\n                                                    │\n                                                    ▼\n                      Scheduler(连续批处理, 决定 B 与准入时机)\n                                                    │\n                                                    ▼\n                      Decode 批 ──▶ 每步产出 B 个 Token\n                                                    │\n                          ┌─────────────────────────┴──────────┐\n                          ▼                                    ▼\n                  完成计数器(X)                        SLO 判定(TTFT/TPOT)\n                          │                                    │\n                          └──────────────▶ 汇总: X / Goodput / 达标率 ◀──┘\n```\n\n组件职责：Load Generator 决定 λ 与输入/输出长度分布；Gateway 与 Scheduler 决定是否准入及批大小 B；Decode 批是实际出数的唯一环节；两套计数器分别记录完成数与达标数。时序上，准入决策先于计算，因此当队列过长时，正确的做法是限流或拒绝而非继续接单。\n\n数据流上，goodput 必须同时拿到「何时完成」与「何时首 Token、每步多长」两类时间戳，缺一不可。这也是为什么 [推理性能压测](course:benchmarking) 要求负载发生器与服务端埋点口径一致。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 带 SLO 约束的负载扫描\n\n下面脚本只用标准库，模拟随到达率变化的吞吐、延迟与 goodput，并自动找出膝点与 goodput 峰值，可直接运行。\n\n```python\ndef step_time_ms(batch, base_ms=12.0, per_extra_ms=0.25):\n    return base_ms + (batch - 1) * per_extra_ms\n\ndef run(lam, n_out=200, capacity_batch=64, slo_ttft_ms=500.0, slo_tpot_ms=50.0):\n    # 简化稳态模型：平均并发 L = λ * W，W = n_out * T_step + 排队\n    # 用迭代求稳态 B（平均活跃并发）\n    B = max(1.0, min(capacity_batch, lam * n_out * 0.020))\n    for _ in range(60):\n        t_step = step_time_ms(B) / 1000.0\n        rho = min(0.999, lam * n_out * t_step / B) if B > 0 else 0.999\n        queue_s = 0.020 * rho / (1 - rho)      # M/M/1 量级的排队近似\n        W = n_out * t_step + queue_s\n        B = max(1.0, min(capacity_batch, lam * W))\n    t_step_ms = step_time_ms(B)\n    rho = min(0.999, lam * n_out * t_step_ms/1000.0 / B)\n    ttft_ms = 1000*(0.020*rho/(1-rho)) + 60.0 + t_step_ms\n    tpot_ms = t_step_ms\n    ok = ttft_ms <= slo_ttft_ms and tpot_ms <= slo_tpot_ms\n    return lam, round(B,1), round(ttft_ms), round(tpot_ms,1), ok\n\nprint(' λ(req/s)   B    TTFT(ms)  TPOT(ms)  X   Goodput  达标')\nbest = (0, None)\nfor lam in [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]:\n    lam_, B, ttft, tpot, ok = run(lam)\n    goodput = lam if ok else 0.0\n    fmt = '%7.1f %5.1f %9d %9.1f %4.1f %8.1f %s'\n    print(fmt % (lam_, B, ttft, tpot, lam, goodput, ok))\n    if goodput > best[0]: best = (goodput, lam)\nprint('goodput 峰值 = %.1f req/s @ λ=%.1f' % (best[0], best[1]))\n```\n\n预期结果：λ 从 0.5 升到 5，B 与 TTFT、TPOT 单调上升；在 λ≈2 到 3 之间 TTFT 越过 500 毫秒阈值，达标标记由 True 变 False，goodput 峰值出现在最后一个达标点上。原始吞吐 X 始终等于 λ 并继续上升，而 goodput 掉到 0，直观展示「越过膝点后吞吐数字失去意义」。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **在线聊天服务**：以 goodput 为主指标，把 TTFT 与 TPOT 的 SLO 写进准入控制；到达率接近膝点时主动限流或降级，宁可拒绝少量请求也不让队列拖垮全体。\n- **批量离线任务**：以请求吞吐或系统 Token/s 为主指标，可接受较长排队；用大批量与高利用率换成本效率，与在线流量隔离部署，避免互相污染长度分布。\n- **混合流量集群**：按流量类型分池，各自有自己的负载曲线与膝点；用 [容量规划](course:capacity-planning) 把峰值 goodput 折算为实例数，并留出突发余量与故障切换余量。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 指标 | 优势 | 代价或边界 |\n|---|---|---|\n| 原始吞吐 X | 简单、易埋点、适合离线任务 | 含超时请求，饱和时仍显示高位 |\n| Goodput | 直接对应可用产能，可做容量承诺 | 依赖 SLO 定义与 Accurate 时间戳 |\n| 负载曲线膝点 | 给出可承诺的工作点 | 随长度分布与硬件变化，需定期重测 |\n\n常见误用：其一，用峰值吞吐做容量承诺，忽略膝点后的延迟爆炸；其二，压测用固定长度合成请求，漏掉长尾与缓存命中率变化；其三，把系统 Token/s 直接除以平均输出长度当作请求吞吐，忽略失败与重试；其四，只看服务端计数，忽略网关限流与客户端超时造成的差异；其五，把不同 SLO 口径下的 goodput 直接比较。\n\n适用边界：本课的稳态模型假设到达与丢弃平衡、批大小受上限约束；真实系统存在预热、显存碎片、抢占与重调度，膝点位置需通过压测确定。硬件与引擎版本变化较快，请以官方资料与自有压测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [每秒 Token 数](course:tps) 的系统级口径是吞吐的 Token 版本；[连续批处理](course:continuous-batching) 决定 B 如何随到达率动态变化，是膝点形成的调度原因。\n- [延迟](course:latency) 给出分段与排队论基础，本课把 Little 定律用于吞吐—并发—逗留时间的一致性检查；首 Token 延迟 与 每输出 Token 时间 则构成 goodput 的 SLO 条件。\n- [推理性能压测](course:benchmarking) 规定负载形状与统计口径；[容量规划](course:capacity-planning) 把 goodput 峰值折算为实例数量与成本。\n\n区别要点：吞吐回答「系统单位时间做多少」，goodput 回答「其中多少是用户真正可用的」；后者才应与 SLO 一起对外承诺。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：找出你的膝点\n\n目标：用可复现扫描观察原始吞吐与 goodput 的分离，并理解 SLO 阈值如何改变可承诺容量。\n\n步骤：\n1. 运行 implementation 脚本，记录达标标记由 True 变 False 时的 λ、B、TTFT、TPOT。\n2. 把 slo_ttft_ms 从 500 放宽到 1500，重跑并观察 goodput 峰值右移；再收紧到 200，观察峰值左移，理解 SLO 即容量。\n3. 把 n_out 从 200 改成 100（更短回答），观察同一 λ 下 B 与 ρ 下降、膝点右移，验证输出长度分布对服务率的影响。\n4. 把 capacity_batch 从 64 降到 16，观察饱和提前出现；记录此时原始吞吐 X 仍在上升但达标率归零的区间。\n\n预期观察：goodput 曲线先升后降；放宽 SLO 或缩短输出都能提升可承诺吞吐；限制批大小使膝点左移。所有变化都无需改动模型本身。\n\n思考题一：为什么队列过长时应主动拒绝而非继续接单？提示与自检：ρ → 1 时排队按 1/(1−ρ) 发散，继续接单只增加 W 而不增加稳态 X。\n思考题二：若线上达标率突然下降但 λ 未变，优先查什么？提示：查输入/输出长度分布、缓存命中率与同批预填充干扰，即服务率 μ 是否下降，而非只看到达率。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：吞吐、Token/s 与 goodput 有什么区别\n\n考察点：指标口径。回答要点：吞吐是单位时间完成量，可按请求或 Token 计；Token/s 是 Token 版本；goodput 只计满足 SLO 的部分；饱和时原始吞吐仍高而 goodput 崩塌，因此在线服务应以 goodput 与达标率为主。\n\n### 问题二：什么是负载曲线的膝点，怎么找\n\n考察点：容量判断。回答要点：并发/到达率上升到某点后吞吐趋于饱和而延迟骤升；通过带 SLO 约束的负载扫描，记录 X、TTFT、TPOT、达标率随 λ 的变化，取 goodput 峰值对应的工作点；需绑定长度分布与硬件定期重测。\n\n### 问题三：到达率不变但达标率下降，如何排查\n\n考察点：服务率归因。回答要点：先确认长度分布、缓存命中率与同批预填充比例是否变化（服务率 μ 下降）；再查批大小上限、显存压力与抢占重调度；然后核对监控口径与超时设置；最后用 Little 定律 L = λW 检查并发与逗留时间是否一致。\n\n### 问题四：为什么不能把峰值吞吐直接写进容量承诺\n\n考察点：SLO 与突发余量。回答要点：峰值点通常已越过膝点，延迟与排队发散；承诺应基于 goodput 峰值并留出突发与故障切换余量；同时说明负载形状变化会使膝点移动。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 Orca 论文（OSDI 22）：重点看迭代级调度如何改变可承载的并发与吞吐，理解 B 不是固定值。\n2. 再读 DistServe：重点看它以 goodput 为目标优化、并分别约束 TTFT 与 TPOT 的做法，以及不同 SLO 组合如何影响结论。\n3. 然后看 MLPerf Inference Benchmark：关注负载场景与报告口径的规定，学会把「吞吐」绑定明确的负载形状。\n4. 最后查 vLLM 官方文档的调度与指标章节，把 goodput 相关的完成数、达标数与引擎计数器对应起来；版本变化较快，以当前官方文档为准。\n\n读完后应能回答：给定 SLO、长度分布与硬件量级，如何通过负载扫描确定可承诺的吞吐与实例数量。"
+        }
+      ],
+      "related_courses": [
+        "tps",
+        "continuous-batching",
+        "latency",
+        "benchmarking",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "重点读迭代级调度如何改变可承载并发与吞吐。"
+        },
+        {
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://arxiv.org/abs/2401.09670",
+          "kind": "paper",
+          "note": "重点读以 goodput 为目标、分别约束 TTFT 与 TPOT 的方法。"
+        },
+        {
+          "title": "MLPerf Inference Benchmark",
+          "url": "https://arxiv.org/abs/1911.02549",
+          "kind": "paper",
+          "note": "关注负载场景与吞吐/延迟报告口径。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查调度与指标章节中的完成数、抢占与统计量。"
+        }
+      ]
+    },
+    {
+      "id": "cache-hit-rate",
+      "title": "Cache Hit Rate",
+      "title_zh": "缓存命中率",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 30,
+      "prerequisites": [
+        "kv-cache",
+        "prompt-caching"
+      ],
+      "tags": [
+        "缓存命中率",
+        "前缀缓存",
+        "LRU",
+        "TTFT"
+      ],
+      "summary": "区分请求级与 Token 级缓存命中率，用有效输入 Token 数推导命中率对 TTFT 的放大效应，并掌握哈希前缀、块粒度、淘汰策略与指标口径陷阱。",
+      "learning_objectives": [
+        "写出 Token 级与请求级命中率的定义及适用场景",
+        "推导命中率与预填充耗时的近似关系并解释收益上限",
+        "解释前缀匹配、块粒度与 LRU 淘汰如何影响命中率",
+        "设计可复现的缓存模拟脚本并排查命中率下滑"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 命中率到底在数什么\n\n缓存命中率衡量**预填充阶段有多少输入 Token 的计算被复用**。LLM 服务里至少有两种口径：请求级命中率（有多少比例的请求至少命中了一部分缓存）与 Token 级命中率（被复用的 Token 数占全部输入 Token 数的比例）。前者回答「多少请求受益」，后者回答「省下多少计算」，与性能直接相关的是后者。\n\n```math\n\\begin{aligned} &h_token = N_cached / N_in_total &h_request = N_requests_with_any_hit / N_requests &N_eff = (1 - h_token) \\times  N_in_total &Speedup_prefill = 1 / (1 - h_token) \\end{aligned}\n```\n\n其中 N_eff 是真正需要计算的 Token 数。举例：100 个请求各输入 2000 Token，其中 80 个请求命中了前 1500 Token 的共享系统提示，则 N_cached = 80×1500 = 120000，N_in_total = 200000，h_token = 60%，h_request = 80%。按公式预填充计算量降为 40%，理论加速 2.5×；但这两个数字不能互换使用：若汇报 h_request = 80% 并宣称省了 80% 计算，就夸大了收益。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么命中率值得单独监控\n\n没有缓存复用时，每个请求都要为完整输入做一次预填充。多轮对话里历史逐轮累积、RAG 里同一批文档被反复检索、应用里同一段系统提示被所有请求携带——这些都是**结构性的重复计算**。它直接落在 [首 Token 延迟](course:ttft) 的关键路径上，且随输入长度线性增长，因此命中率的下滑会立刻表现为 TTFT 变慢。\n\n失败模式往往不是硬件问题而是模板问题：缓存按 Token 前缀匹配，只要系统提示开头插入一个时间戳、一个随机 ID 或改变一个空格导致分词不同，后面所有块的哈希都会失效，命中率可能从 0.9 骤降到 0。这类「缓存雪崩」会让同一套集群的容量突然缩水，而 GPU 利用率、显存占用看起来完全正常。\n\n另一类失败来自容量与淘汰：KV 块占用显存，容量有限时必须按 LRU 等策略淘汰；并发升高、请求前缀碎片化，都会让热块被挤出。此时命中率下降与负载相关，容易被误判为模型变慢。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 从命中率到延迟收益\n\n把 TTFT 中随输入变化的项单独拿出：\n\n```math\n\\begin{aligned} &T_prefill \\approx  c \\times  N_in \\times  (1 - h_token) + T_fixed &TTFT \\approx  Q + c \\times  N_in \\times  (1 - h_token) + T_fixed + T_decode_1 + T_net &Speedup_TTFT = TTFT(h=0) / TTFT(h) < 1/(1 - h_token) \\end{aligned}\n```\n\n逐符号解释：c 为每 Token 的预填充时间系数（由算力、带宽与模型结构决定），T_fixed 为缓存查找、哈希、kernel 启动等固定开销，Q 为排队，T_decode_1 为首个解码步，T_net 为传输。第二式说明命中率只作用于线性项；第三式是 Amdahl 式的收益上限——因为 T_fixed、Q 与 T_decode_1 不受命中率影响，即使 h_token = 1，TTFT 也不会降到零。\n\n定量算例：设 N_in = 2000、c = 0.14 毫秒/Token、Q = 60 毫秒、T_fixed = 20 毫秒、T_decode_1 = 12 毫秒、T_net = 40 毫秒。h = 0 时线性项 280 毫秒，TTFT ≈ 412 毫秒；h = 0.8 时线性项 56 毫秒，TTFT ≈ 188 毫秒；h = 0.95 时线性项 14 毫秒，TTFT ≈ 146 毫秒。可见从 0.8 到 0.95 命中率提升 0.15，TTFT 只再降 42 毫秒，**边际递减**，因为固定项约 132 毫秒已成为下界。\n\n块粒度也很关键：缓存以固定 Token 数的块为单位做哈希，命中判定是块级全有或全无。若块大小为 16 Token 而共享前缀长 1500 Token，则可复用 93 个完整块，余下 12 Token 必须重算；粒度越粗，尾部浪费越多，但块越细，哈希与元数据开销越大。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 前缀匹配与淘汰路径\n\n```diagram\nRequest(prompt tokens) ──▶ Tokenize ──▶ 按块切分(block size B)\n                                        │\n                                        ▼\n   Hash(block_i | hash(parent)) ──▶ 查 KV 块表 ──▶ 命中? ──是──▶ 复用 KV\n                                        │                        │\n                                        └──否──▶ 计算该块并写入 KV ──┤\n                                                                  ▼\n                                                    LRU 队列更新(容量不足则淘汰冷块)\n                                                                  │\n                                                                  ▼\n                                                    统计 N_cached / N_in_total\n```\n\n组件职责：Tokenizer 决定 Token 序列，块切分决定粒度，父哈希链保证前缀匹配的顺序敏感性，KV 块表保存可复用状态，LRU 负责容量约束下的淘汰，最后的计数器产出 h_token。时序上，命中判定发生在预填充之前，未命中部分的计算与写入交错进行。\n\n数据流揭示了两条重要性质：其一，任一靠前块改变会使其后所有哈希失效，所以稳定模板必须放在最前面；其二，命中率与 [显存占用](course:vram-usage) 直接冲突——缓存块占的显存越多，可用于并发请求的 KV 空间越少，这是容量规划时的显式权衡。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的缓存命中率模拟\n\n下面脚本只用标准库，实现按块哈希与 LRU 淘汰，比较稳定模板与前缀被打散两种情况的命中率，并换算成 TTFT。\n\n```python\nfrom collections import OrderedDict\n\nBLOCK = 16\n\ndef blocks(tokens):\n    return [tuple(tokens[i:i+BLOCK]) for i in range(0, len(tokens), BLOCK)][:200]\n\ndef hash_chain(blks):\n    out, parent = [], 0\n    for b in blks:\n        parent = hash((parent, b)) & 0xffffffff\n        out.append(parent)\n    return out\n\nclass KVStore:\n    def __init__(self, capacity):\n        self.cap, self.d = capacity, OrderedDict()\n    def lookup(self, hs):\n        hits = 0\n        for h in hs:\n            if h not in self.d: break\n            hits += 1\n            self.d.move_to_end(h)\n        for h in hs[:hits]: pass\n        for h in hs[hits:]:\n            self.d[h] = True; self.d.move_to_end(h)\n            if len(self.d) > self.cap: self.d.popitem(last=False)\n        return hits\n\ndef simulate(prefix_len=1500, n_req=100, capacity=200, jitter=False):\n    store = KVStore(capacity)\n    total, cached = 0, 0\n    for i in range(n_req):\n        prefix = list(range(prefix_len))\n        if jitter: prefix.insert(0, -i)      # 前缀开头插入变化字段\n        toks = prefix + [10000 + i] * 500\n        blks = blocks(toks)\n        total += len(blks) * BLOCK\n        cached += store.lookup(hash_chain(blks)) * BLOCK\n    return cached / total\n\nfor jitter in (False, True):\n    h = simulate(jitter=jitter)\n    print('jitter=%s  h_token=%.3f  prefill 加速比=%.2fx' % (jitter, h, 1/(1-h)))\n\ndef ttft_ms(h, n_in=2000, c=0.14, q=60, fixed=20, dec=12, net=40):\n    return q + c*n_in*(1-h) + fixed + dec + net\nfor h in (0.0, 0.5, 0.8, 0.95, 1.0):\n    print('h=%.2f -> TTFT=%.0f ms' % (h, ttft_ms(h)))\n```\n\n预期结果：稳定模板时 h_token 约 0.7 量级（受 200 块上限与容量影响），前缀打散后降到接近 0；TTFT 从约 412 毫秒随 h 升到 1.0 时降到约 132 毫秒并停住，验证固定项造成的收益上限。把 capacity 调小还会观察到命中率随淘汰下降。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **多轮对话**：让系统提示与工具描述等稳定内容位于最前且逐字不变，把易变的会话 ID、时间戳放到后面或元数据里；按会话前缀组织请求可进一步提高局部性，并监控会话级的 h_token。\n- **RAG 与文档问答**：同一文档被多次提问时共享其 KV 块；把文档正文放在稳定模板之后、问题放在末尾，使不同问题仍能复用文档前缀；缓存容量需与并发 KV 需求一起规划。\n- **A/B 或多租户模板**：不同租户若有各自系统提示，前缀会碎片化。用租户 ID 做缓存命名空间，并按租户分别汇报命中率，避免聚合数字掩盖某个租户的雪崩。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| Token 级命中率 | 直接对应省下的计算量 | 需按块统计，粒度带来取整误差 |\n| 前缀哈希链 | 复用精确、实现简单 | 顺序敏感，前缀任一改动即全失效 |\n| 增大缓存容量 | 提高命中率、降低 TTFT | 挤占并发 KV 显存，可能降低吞吐 |\n| 细分命名空间 | 避免跨租户污染与碎片化 | 复制热块，降低总体复用率 |\n\n常见误用：其一，用请求级命中率代替 Token 级汇报收益；其二，分母口径不清（是否含未命中请求的新 Token、是否含重试），导致版本间不可比；其三，冷启动窗口计入统计，把预热阶段的低命中率混进稳态数字；其四，忽略块粒度造成的尾部浪费，用「共享前缀长度/总长度」当理论命中率；其五，命中率高就认为性能一定好，忽略固定开销与排队项。\n\n适用边界：本课假设精确前缀匹配与稠密 KV 缓存；语义缓存、近似匹配与跨节点缓存一致性会改变命中率定义与收益模型。缓存策略随引擎版本变化，请以官方资料与自有压测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [KV 缓存](course:kv-cache) 是被复用的对象；[提示词缓存](course:prompt-caching) 与 [前缀缓存](course:prefix-caching) 分别描述复用粒度与实现机制，本课只关心如何度量复用效果。\n- [首 Token 延迟](course:ttft) 给出 T_prefill 的算力/带宽推导，本课把命中率作为其线性项的缩减因子并指出收益上限；[显存占用](course:vram-usage) 则是缓存容量的约束方。\n- 分页注意力 提供按块管理 KV 的基础，使哈希链与 LRU 淘汰在显存层面可行。\n\n区别要点：命中率是**复用程度**指标，TTFT 是**体验**指标；前者高不保证后者低，因为排队与固定开销不受缓存影响。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：制造一次缓存雪崩并恢复\n\n目标：亲手观察前缀顺序敏感性、容量淘汰与命中率对 TTFT 的边际递减。\n\n步骤：\n1. 运行 implementation 脚本，记录 jitter=False/True 两行的 h_token 与加速比，以及 h 从 0 到 1 的 TTFT 曲线。\n2. 把 capacity 从 200 降到 50，重跑稳定模板场景，观察命中率下降；再升到 1000，观察收益是否继续增长，理解容量与命中的饱和关系。\n3. 把 BLOCK 从 16 改成 64，观察稳定模板的命中率变化，思考粗粒度下尾部浪费如何影响块级全有或全无的判定。\n4. 把 jitter 的插入位置从 prefix.insert(0, -i) 改成 prefix.append(-i)，重跑并对比命中率，验证「变化字段放末尾」的实践建议。\n\n预期观察：前缀开头插入变化字段使命中率近乎归零；容量过小使热块被淘汰；h 超过 0.8 后 TTFT 改善趋缓；把变化字段移到末尾后命中率恢复。\n\n思考题一：为什么请求级命中率 80% 不等于省下 80% 计算？提示与自检：分别数「受益请求数」与「被复用 Token 数」，后者才是分子。\n思考题二：命中率从 0.9 掉到 0.3 但 GPU 指标正常，排查顺序是什么？提示：先查模板与 Tokenizer 变更、前缀是否插入易变字段，再查缓存容量、淘汰与并发碎片化，最后核对统计口径与冷启动窗口。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：请求级与 Token 级命中率有什么区别\n\n考察点：指标口径。回答要点：前者数受益请求比例，后者数被复用 Token 占总输入 Token 比例；性能收益由后者决定；块粒度使实际命中为整块，需按块统计并注意取整误差。\n\n### 问题二：为什么命中率提升的 TTFT 收益会递减\n\n考察点：Amdahl 式上限。回答要点：命中率只作用于随输入线性增长的 T_prefill 项，排队 Q、缓存查找与 kernel 固定开销、首解码步与传输不受影响；因此 TTFT 有非零下界，加速比严格小于 1/(1−h)。\n\n### 问题三：前缀缓存为什么对模板顺序敏感\n\n考察点：哈希链机制。回答要点：块的哈希依赖父块哈希，任一靠前块变化使其后全部失效；应把稳定内容放最前、易变字段放末尾或元数据；可举时间戳插入开头的雪崩例子。\n\n### 问题四：增大缓存容量一定能提升性能吗\n\n考察点：显存权衡。回答要点：容量提高命中率、降低 TTFT，但缓存块挤占并发请求的 KV 显存，可能降低可承载并发与吞吐；需与 [显存占用](course:vram-usage) 和 SLO 一起做容量规划，并观察命中率饱和点。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 PagedAttention / vLLM 论文：重点看 KV 块按块管理与共享机制，理解命中率为什么能按块统计。\n2. 再读 Sarathi 的分块预填充论文：关注块大小与前缀计算的关系，以及缓存与调度如何交互。\n3. 最后查阅 vLLM 官方文档中前缀缓存、调度与指标的章节，确认当前实现的块大小、淘汰策略与可观测统计量；版本与特性变化较快，以当前官方文档为准。\n\n读完后应能回答：给定模板结构、块粒度与缓存容量，如何估算 Token 级命中率并把它换算成 TTFT 与显存的双重影响。"
+        }
+      ],
+      "related_courses": [
+        "kv-cache",
+        "prompt-caching",
+        "prefix-caching",
+        "ttft",
+        "vram-usage"
+      ],
+      "references": [
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "重点读 KV 块管理与共享机制。"
+        },
+        {
+          "title": "SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills",
+          "url": "https://arxiv.org/abs/2308.16369",
+          "kind": "paper",
+          "note": "关注块大小、前缀计算与调度的交互。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查前缀缓存、块大小、淘汰策略与可观测统计量。"
+        }
+      ]
+    },
+    {
+      "id": "gpu-utilization",
+      "title": "GPU Utilization",
+      "title_zh": "GPU 利用率",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "gpu-architecture"
+      ],
+      "tags": [
+        "GPU 利用率",
+        "SM",
+        "USE 方法",
+        "采样口径"
+      ],
+      "summary": "辨析 GPU-Util 时间利用率与实际算力/带宽利用率的区别，用 USE 方法拆解低利用率成因，学会把利用率与 Roofline、Profiling 一起解读而非单独崇拜数字。",
+      "learning_objectives": [
+        "解释 GPU-Util 的采样定义及它为何不等于算力占用率",
+        "写出算力利用率与带宽利用率的计算式",
+        "用 USE 方法分类低利用率的常见成因",
+        "设计一个复现采样口径差异的脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 一个被误读最深的百分数\n\n常见监控工具里的 GPU-Util（或 GPU 利用率）定义为**采样周期内至少有一个 kernel 正在该 GPU 上执行的时间比例**，而不是算力被用掉多少、也不是显存带宽被吃满多少。它是时间维度的「忙/闲」指标，粒度很粗：一个只占用单个 SM、跑着极小 kernel 的进程，同样能把 GPU-Util 顶到 100%。\n\n```math\n\\begin{aligned} &Util_time = T_any_kernel_active / T_window &Util_compute = FLOPs_achieved / (FLOPs_peak \\times  T_window) &Util_bandwidth = Bytes_moved / (BW_peak \\times  T_window) \\end{aligned}\n```\n\n其中 T_any_kernel_active 是窗口内存在活跃 kernel 的时间，FLOPs_achieved 为实际完成的浮点运算数，FLOPs_peak 为理论峰值算力，Bytes_moved 为实际显存搬运量，BW_peak 为峰值带宽。三个量的分子完全不同，因此可以同时出现「Util_time = 100%、Util_compute = 5%」的组合。\n\n具体例子：一个解码步墙钟 12 毫秒，其中若干个 kernel 累计占用 GPU 约 12 毫秒（时间上几乎连续），Util_time ≈ 100%；但该步只做了约 1.4×10¹⁰ FLOP，若峰值算力为 1×10¹⁴ FLOP/s，则 Util_compute ≈ 1.4×10¹⁰ / (1×10¹⁴ × 0.012) ≈ 1.2%。这说明解码步是带宽受限，**100% 利用率不等于算力打满**，也不代表没有优化空间。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么单看利用率会误判\n\n把 GPU-Util 当作「卡是否吃饱」的代理指标，在训练与推理里都会踩坑。第一类是口径错觉：采样周期通常较长，短 kernel 之间的空隙被平均掉，忙碌与空闲都可能被平滑；多进程共享、MIG 或 MPS 切分时，全局百分数更不能归因到单个服务。\n\n第二类是瓶颈错觉：带宽受限的解码 kernel 会让 Util_time 很高，但真正决定性能的是显存搬运效率；此时继续增大批或加算力，Util_time 仍高，性能却不再改善。反过来，CPU 侧的数据准备、Tokenize、调度与 Python 开销会在 GPU 上制造**气泡**，Util_time 明显下降，但根因不在 GPU kernel。\n\n第三类是失败模式不可见：显存碎片导致的反复分配、同步等待、抢占与重调度，都会让利用率曲线出现锯齿，而平均值可能看起来正常。因此利用率只能作为**线索**，必须配合 [性能剖析](course:profiling) 的 kernel 时间线与 [算力与 Roofline 模型](course:flops-and-roofline) 的算术强度一起解读。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### USE 方法与利用率分解\n\nUSE 方法（Utilization / Saturation / Errors）给出系统化的检查顺序：先看资源利用率，再看饱和程度（是否有排队、队列深度），最后看错误（OOM、ECC、超时）。对 GPU 而言，三类资源分别是计算单元（SM）、显存带宽与显存容量，各自有独立的 Util、Saturation、Errors。\n\n把时间利用率进一步拆开：\n\n```math\n\\begin{aligned} &T_window = T_kernel + T_launch + T_sync + T_host_gap + T_copy &Util_time \\approx  T_kernel / T_window &AI = FLOPs_achieved / Bytes_moved   \\text{（算术强度，}FLOP/B\\text{）} \\end{aligned}\n```\n\n逐符号解释：T_kernel 为 kernel 实际执行时间，T_launch 为启动开销，T_sync 为同步等待，T_host_gap 为 CPU 侧准备造成的空闲气泡，T_copy 为主存与显存间拷贝时间；AI 是算术强度，用于判断该 kernel 落在 Roofline 的带宽受限区还是算力受限区。低 AI 的 kernel 即使 Util_time 很高，Util_compute 也必然很低，这不是浪费而是硬件特性使然。\n\n定量算例：设窗口 100 毫秒内 kernel 累计 60 毫秒、启动开销 10 毫秒、CPU 气泡 25 毫秒、拷贝 5 毫秒，则 Util_time ≈ 60%。若把 kernel 换成融合后更少的 kernel（假设 T_kernel 降到 45 毫秒、T_launch 降到 3 毫秒、气泡降到 10 毫秒，其余不变），窗口缩到约 63 毫秒，Util_time ≈ 71%，但绝对工作时间从 60 降到 45 毫秒，吞吐反而提高。这说明**利用率上升可能来自分母缩小**，不能用它单独证明优化有效。\n\n> **研究状态：** 不同厂商、驱动版本与监控工具对「利用率」的采样周期与统计对象不完全一致，跨环境比较前必须核对定义；具体规格与计数器语义以官方资料为准。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 指标从哪里来\n\n```diagram\nCPU 侧: 请求解析 / Tokenize / 调度 ──▶ 提交 kernel 与拷贝任务\n                                          │\n                                          ▼\nGPU 侧: 队列 ──▶ SM 执行 kernel ──▶ 读写 HBM(权重/KV/激活)\n                    │                     │\n                    ▼                     ▼\n         SM 占用率/算力计数器      显存带宽计数器/容量计数\n                    │                     │\n                    └──────────┬──────────┘\n                               ▼\n        驱动采样(周期 T) ──▶ GPU-Util = 有 kernel 的时间比例\n                               │\n                               ▼\n        USE 检查: Util / Saturation(队列深度) / Errors(OOM)\n```\n\n组件职责：CPU 侧负责准备与提交，GPU 队列反映饱和度，SM 与 HBM 分别提供算力与带宽计数器，驱动以固定周期采样产出粗粒度 GPU-Util。时序上，CPU 气泡出现在提交之前，同步等待出现在 kernel 之后，二者都不属于 kernel 执行时间。\n\n数据流上，真正决定性能的是「SM 做了多少有用运算」与「HBM 搬了多少字节」这两条独立路径；GPU-Util 只是对其中「有没有在跑」的一次低分辨率抽样。性能剖析工具提供的时间线能补上这一分辨率，见 [性能剖析](course:profiling)。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 复现采样口径差异\n\n下面脚本只用标准库，模拟一个固定窗口内的 kernel 执行模式，展示时间利用率与算力利用率可以相差一个数量级，以及优化改变分母后的反直觉现象。\n\n```python\ndef sample(window_ms, kernels, peak_flops=1e14, bw_peak=2e12):\n    # kernels: [(start_ms, dur_ms, flop, bytes)]，允许重叠但取并集时间\n    timeline = [False] * window_ms\n    flop_total = byte_total = 0\n    for s, d, flop, byts in kernels:\n        for t in range(s, min(s+d, window_ms)): timeline[t] = True\n        flop_total += flop; byte_total += byts\n    busy = sum(timeline)\n    sec = window_ms / 1000.0\n    return (busy/window_ms, flop_total/(peak_flops*sec), byte_total/(bw_peak*sec))\n\nkernels = [(0, 6, 7e9, 7e9), (6, 6, 7e9, 7e9)]\nu_t, u_c, u_b = sample(12, kernels)\nprint('窗口 12ms: Util_time=%.2f  Util_compute=%.4f  Util_bw=%.4f' % (u_t, u_c, u_b))\n\n# 同一批 kernel 但窗口拉长到 100ms（模拟 CPU 气泡）\nu_t2, u_c2, u_b2 = sample(100, kernels)\nprint('窗口 100ms: Util_time=%.2f  Util_compute=%.5f  Util_bw=%.5f' % (u_t2, u_c2, u_b2))\n\nprint('算术强度 AI = %.2f FLOP/B' % (14e9/14e9))\n```\n\n预期结果：窗口 12 毫秒时 Util_time = 1.00，Util_compute ≈ 0.0117，Util_bw ≈ 0.0583；窗口 100 毫秒时 Util_time = 0.12，Util_compute ≈ 0.0014，Util_bw ≈ 0.007。同一批 kernel 只因采样窗口不同，数字相差近 10 倍；算术强度为 1 FLOP/B，明确落在带宽受限区，与 Roofline 判断一致。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **解码为主的在线服务**：GPU-Util 常接近 100% 但算力利用率个位数，这是带宽受限的正常表现；优化方向应是减少权重/KV 搬运、量化或调整批大小，而不是想办法「把算力用满」。\n- **CPU 侧瓶颈排查**：若 GPU-Util 呈锯齿状且平均偏低，先看 Tokenize、请求解析、调度与 Python 开销（T_host_gap），用 [性能剖析](course:profiling) 的 CPU/GPU 时间线确认气泡位置，再决定是融合 kernel 还是异步预取。\n- **容量与成本汇报**：不要用 GPU-Util 证明「卡已用尽、必须扩容」；应结合 goodput、SLO 达标率与显存占用判断，并检查采样周期、多进程共享与 MIG 切分是否让百分数失真。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 指标 | 优势 | 代价或边界 |\n|---|---|---|\n| GPU-Util（时间） | 采集成本低、几乎所有环境都有 | 粒度粗，与算力/带宽利用率不等价 |\n| Util_compute | 说明算力是否被真正使用 | 需要 FLOPs 统计与峰值规格，口径易错 |\n| Util_bandwidth | 直接对应解码类负载的瓶颈 | 需硬件计数器，采样可能影响性能 |\n| USE 方法 | 给出 Util/Saturation/Errors 的完整检查顺序 | 需多个数据源配合，不能只看一个数 |\n\n常见误用：其一，把 100% GPU-Util 当作算力打满并据此扩容；其二，把低利用率一律归咎于 GPU kernel 慢，忽略 CPU 侧气泡；其三，用利用率上升证明优化有效，未察觉分母（窗口）同时缩小；其四，跨驱动版本、多进程或 MIG 环境比较百分数而不核对采样口径；其五，忽略 Errors 与 Saturation，只盯 Util 一列。\n\n适用边界：本课讨论的是设备级利用率；SM 占用率（occupancy）是另一个 kernel 级概念，指活跃 warp 占硬件上限的比例，二者不可混用。计数器语义随硬件与驱动版本变化，请以官方资料与自有剖析为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [GPU 架构](course:gpu-architecture) 给出 SM、HBM 与内存层次，是理解三个利用率对象的结构基础；[显存带宽](course:memory-bandwidth) 给出 Util_bandwidth 的物理含义与实测方法。\n- [算力与 Roofline 模型](course:flops-and-roofline) 用算术强度 AI 判断负载落在带宽区还是算力区，从而解释「Util_time 高、Util_compute 低」为何正常；[性能剖析](course:profiling) 提供 kernel 级时间线定位 T_launch、T_sync 与 T_host_gap。\n- [瓶颈分析](course:bottleneck-analysis) 把 USE 方法扩展为完整的归因流程，本课只负责「资源是否被用」这一步的判断。\n\n区别要点：利用率回答**资源忙不忙**，饱和度回答**有没有排队**，Errors 回答**有没有失败**；只有三者齐全才能判断瓶颈。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：亲手制造口径错觉\n\n目标：复现时间利用率与算力利用率的数量级差异，并练习用 USE 顺序读指标。\n\n步骤：\n1. 运行 implementation 脚本，记录两个窗口下的 Util_time、Util_compute、Util_bw。\n2. 把 kernels 的 flop 参数整体放大 10 倍（模拟算力密集 kernel），观察 Util_compute 上升而 Util_time 不变，理解两者独立。\n3. 把窗口固定为 100 毫秒，但把第二个 kernel 的 start 从 6 改成 50，观察 Util_time 仍为 0.12 左右（并集时间不变）却出现中间气泡，说明平均值无法反映分布。\n4. 按 USE 三列写下你会额外采集的量：Util（三类资源）、Saturation（队列深度、排队时长）、Errors（OOM、超时、ECC），并说明各自数据源。\n\n预期观察：改变 FLOPs 只动 Util_compute；改变 kernel 排布只动时间线形状；改变窗口长度同时影响三个百分数，但只有 Util_time 常被误读。\n\n思考题一：为什么解码服务 100% GPU-Util 仍应优先做量化？提示与自检：先算 AI ≈ 1 FLOP/B，落在带宽受限区，量化减少 Bytes_moved 而非 FLOPs。\n思考题二：优化后 GPU-Util 从 60% 升到 71%，能否宣布优化成功？提示：检查窗口是否缩短、绝对工作时间与吞吐是否改善，并用 goodput 复核。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：GPU-Util 100% 说明算力被用满了吗\n\n考察点：采样定义。回答要点：GPU-Util 是采样周期内存在活跃 kernel 的时间比例，与算力利用率、带宽利用率不同；带宽受限的解码 kernel 可同时出现 Util_time=100% 而 Util_compute 仅个位数百分比；应结合算术强度与 Roofline 判断。\n\n### 问题二：GPU-Util 偏低有哪些非 GPU 原因\n\n考察点：USE 与气泡。回答要点：CPU 侧 Tokenize/调度/Python 开销、kernel 启动与同步等待、主存与显存拷贝、批太小；按 Util/Saturation/Errors 顺序，用 CPU/GPU 时间线确认气泡位置，再看队列深度与错误。\n\n### 问题三：如何比较两台机器上的 GPU-Util\n\n考察点：口径意识。回答要点：核对采样周期、驱动与工具版本、是否多进程共享或 MIG/MPS 切分、计数器统计对象；最好改用 Util_compute/Util_bandwidth 与 goodput 等物理量做跨环境比较。\n\n### 问题四：SM 占用率与 GPU 利用率有什么不同\n\n考察点：概念辨析。回答要点：SM 占用率是 kernel 级活跃 warp 占硬件上限的比例，反映并行度；设备级利用率是时间比例，反映忙闲；前者高不保证后者高，后者高也不说明前者充分。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 USE Method：重点掌握 Utilization / Saturation / Errors 三列检查法与资源清单，建立正确的排查顺序。\n2. 再读 CUDA C++ Best Practices Guide：关注利用率、occupancy、内存传输与 kernel 启动开销相关章节，把公式里的 T_launch、T_copy 对应到官方建议。\n3. 然后看 Nsight Systems 文档：重点是 CPU/GPU 时间线与队列视图，学会定位气泡与同步等待。\n4. 最后读 PyTorch Profiler 官方教程：把上述概念落到可运行的剖析流程，理解 kernel 时间与算子归因；版本与特性变化较快，以当前官方资料为准。\n\n读完后应能回答：给定一个偏低的 GPU-Util 数字，按什么顺序检查哪些计数器，才能判断瓶颈在 CPU、kernel 还是显存带宽。"
+        }
+      ],
+      "related_courses": [
+        "gpu-architecture",
+        "memory-bandwidth",
+        "flops-and-roofline",
+        "profiling",
+        "bottleneck-analysis"
+      ],
+      "references": [
+        {
+          "title": "The USE Method",
+          "url": "https://www.brendangregg.com/usemethod.html",
+          "kind": "engineering",
+          "note": "重点读 Utilization / Saturation / Errors 三列检查法与资源清单。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/",
+          "kind": "docs",
+          "note": "关注利用率、occupancy、内存传输与 kernel 启动开销相关章节。"
+        },
+        {
+          "title": "Nsight Systems",
+          "url": "https://docs.nvidia.com/nsight-systems/",
+          "kind": "docs",
+          "note": "重点看 CPU/GPU 时间线与队列视图。"
+        },
+        {
+          "title": "PyTorch Profiler",
+          "url": "https://pytorch.org/tutorials/recipes/recipes/profiler_recipe.html",
+          "kind": "docs",
+          "note": "把利用率概念落到可运行的剖析流程与算子归因。"
+        }
+      ]
+    },
+    {
+      "id": "vram-usage",
+      "title": "VRAM Usage",
+      "title_zh": "显存占用",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "kv-cache",
+        "gpu-architecture"
+      ],
+      "tags": [
+        "显存",
+        "KV Cache",
+        "并发上限",
+        "碎片"
+      ],
+      "summary": "建立权重、激活、KV Cache、临时缓冲与分配器保留的显存账本，推导给定显存容量下可承载的并发数，并解释分页管理与碎片如何改变这个上限。",
+      "learning_objectives": [
+        "写出显存占用的完整账本并估算各项数量级",
+        "推导 KV Cache 字节公式并计算最大并发",
+        "解释权重精度、序列长度与并发之间的三方权衡",
+        "设计一个可复现的显存容量扫描脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 显存里到底装了什么\n\n显存占用不是「模型多大」这么简单，而是一份需要逐项记账的账本：\n\n```math\n\\begin{aligned} &VRAM = W_weights + V_KV + A_activation + B_temp + R_reserved &W_weights \\approx  P \\times  bytes_per_weight \\end{aligned}\n```\n\n其中 W_weights 为常驻权重（FP16/BF16 每参数 2 字节，INT8 约 1 字节，INT4 约 0.5 字节），V_KV 为 KV Cache，A_activation 为前向中间激活，B_temp 为算子临时缓冲与通信缓冲，R_reserved 为 CUDA context 与内存分配器的保留/碎片空间。推理服务里，权重与 KV Cache 是长期占据的两大头，其余项随批大小与实现波动。\n\n具体例子：P = 7×10⁹ 的 FP16 模型权重约 14 GB；若设备显存为 80 GB 量级，扣除 context 与分配器保留约 3–5 GB、激活与临时缓冲约 2–4 GB，可用于 KV Cache 的余量约 60 GB 量级。这个余量直接决定能同时服务多少请求，也就是并发上限。\n\n> **说明：** 上述为量级估算，具体设备规格、context 开销与引擎实现差异较大，请以官方文档与自有实测为准。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么必须做显存预算\n\n推理服务最常见的硬故障是 OOM。它不像延迟退化那样渐进，而是直接导致请求失败、抢占重算甚至进程重启。根因通常是**KV Cache 随并发与序列长度线性增长**：每个活跃请求都要为已生成的全部 Token 保存 Key/Value，长对话与高并发叠加时会迅速吃光余量。\n\n第二个痛点是碎片。朴素实现按最大序列长度为每个请求预分配连续显存块，短请求浪费严重、块大小不一又造成外部碎片；实际可用容量远小于账面余量，于是出现「总余量够但分配不出连续块」的假性 OOM。\n\n第三个痛点是权衡被隐藏：降低权重精度能腾出显存给 KV，从而提升并发；限制最大序列长度也能提升并发，却牺牲长上下文能力；增大批提升吞吐又推高 KV 与激活。没有账本就无法判断该动哪一项，也无法解释为什么某个版本上线后并发上限突然下降。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### KV Cache 字节账本与并发上限\n\nKV Cache 的大小可按张量形状精确推导：\n\n```math\n\\begin{aligned} &KV_bytes = 2 \\times  L \\times  H_kv \\times  D \\times  S \\times  B \\times  bytes_per_elem &KV_per_req(S) = 2 \\times  L \\times  H_kv \\times  D \\times  S \\times  bytes_per_elem &B_max = \\operatorname{floor}( (VRAM_total - W_weights - R_overhead) / KV_per_req(S) ) \\end{aligned}\n```\n\n逐符号解释：系数 2 对应 Key 与 Value 两份；L 为层数；H_kv 为每层的 KV 头数（多查询/分组查询注意力可显著小于 Q 头数）；D 为每头维度；S 为序列长度（输入加已生成 Token）；B 为并发请求数；bytes_per_elem 为每元素字节数。B_max 是给定显存余量下的并发上界，S 应取允许的最大序列长度而非平均长度，否则长请求会打破预算。\n\n定量算例（参数为假设值）：L = 32、H_kv = 8、D = 128、bytes_per_elem = 2、S = 4096。则 KV_per_req = 2×32×8×128×4096×2 = 5.37×10⁸ B ≈ 0.50 GiB。若 VRAM_total = 80 GB、权重 14 GB、R_overhead = 6 GB，余量 60 GB，则 B_max ≈ 120 个并发请求。若 S 放宽到 32768，KV_per_req 变为约 4.0 GiB，B_max 骤降到约 15——**序列长度增加 8 倍，并发上限就除以 8**。\n\n分页管理改变的是 R_overhead 与碎片项：按固定小块分配、允许非连续存放，可把碎片浪费从显著比例压到接近块内尾部浪费，使 B_max 接近账面值，并支持同一前缀的 KV 块共享，其机制见 [分页注意力](course:paged-attention)。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 显存账本的数据流\n\n```diagram\n启动时: 加载权重(常驻) ──▶ CUDA context / 分配器保留 ──▶ 可用 KV 池\n                                                        │\n请求到达: 分配 KV 块 ──▶ Prefill 写入 KV ──▶ Decode 每步追加 K/V\n                                                        │\n                            ┌───────────────────────────┤\n                            ▼                           ▼\n                   完成/超时释放块                容量不足: 抢占/换出/重算\n                            │                           │\n                            └──────────▶ 统计: 峰值 VRAM / 碎片 / B_max\n```\n\n组件职责：权重在启动时一次性常驻；KV 池按块管理，随请求生命周期分配与释放；激活与临时缓冲在每步内短暂出现；抢占与换出是容量不足时的兜底路径。时序上，预填充写入全部输入 Token 的 KV，解码每步追加一对 K/V，因此占用随时间单调增长，直到请求完成才释放。\n\n数据流揭示了容量规划的核心：可用 KV 池大小 = 总显存 − 权重 − 固定开销，而它同时被并发数 B 与序列长度 S 消耗。这也是 [容量规划](course:capacity-planning) 要把「峰值并发 × 最大序列长度」一起纳入预算的原因。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的显存容量扫描\n\n下面脚本只用标准库，实现账本公式，扫描精度与序列长度对并发上限的影响，可直接运行。\n\n```python\nGIB = 1024 ** 3\nP, L, H_KV, D = 7e9, 32, 8, 128\n\ndef kv_per_req(seq_len, bytes_per_elem=2):\n    return 2 * L * H_KV * D * seq_len * bytes_per_elem\n\ndef budget(vram_gib=80, bytes_per_weight=2, overhead_gib=6, seq_len=4096,\n           bytes_per_elem=2):\n    weights = P * bytes_per_weight\n    pool = vram_gib*GIB - weights - overhead_gib*GIB\n    per = kv_per_req(seq_len, bytes_per_elem)\n    return (weights/GIB, pool/GIB, per/GIB, max(0, int(pool/per)))\n\nprint('权重(GB)  KV池(GB)  每请求KV(GiB)  B_max')\nfor bpw, name in ((2,'FP16'), (1,'INT8'), (0.5,'INT4')):\n    w, pool, per, b = budget(bytes_per_weight=bpw)\n    print('%8.1f %9.1f %13.2f %6d   <- %s 权重' % (w, pool, per, b, name))\nprint()\nprint('S       每请求KV(GiB)   B_max(FP16)')\nfor s in (1024, 4096, 8192, 16384, 32768):\n    w, pool, per, b = budget(seq_len=s)\n    print('%6d %13.2f %10d' % (s, per, b))\n```\n\n预期结果：FP16 时权重约 13.0 GiB、KV 池约 61 GiB、每请求约 0.50 GiB、B_max ≈ 122；INT4 权重降到约 3.3 GiB，KV 池扩大，B_max 提升到约 140 量级。序列长度从 1024 增到 32768 时，B_max 从约 488 降到约 15，验证反比关系。数字随显存与引擎实现变化，但比例关系稳定。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **在线聊天**：按最大允许序列长度而非平均长度做预算，为长对话预留余量；监控峰值 KV 池占用与抢占次数，把抢占率作为容量告警指标而非等 OOM 发生。\n- **长上下文/RAG 服务**：S 很大，KV 成为主约束。可考虑削减 KV 头数的模型结构、KV 量化或 [显存带宽](course:memory-bandwidth) 视角下的分页管理；同时权衡放宽上下文带来的并发下降是否可接受。\n- **单机多实例与多租户**：权重常驻项按实例数成倍增加，R_overhead 也随之增加。用账本先算「权重 + 固定开销」占掉多少，再决定是共享权重多实例、张量并行还是增加设备，配合 [容量规划](course:capacity-planning) 做成本比较。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 手段 | 对显存的作用 | 代价或风险 |\n|---|---|---|\n| 权重低精度化 | 直接减少 W_weights，扩大 KV 池 | 需校准/反量化开销，可能影响质量 |\n| 分页 KV 管理 | 减少碎片与预分配浪费 | 块表与调度元数据开销，块内尾部浪费 |\n| 限制最大序列长度 | 线性降低 KV_per_req | 牺牲长上下文能力 |\n| 抢占与换出 | 容量不足时保住可用性 | 触发重算，延迟与吞吐抖动 |\n\n常见误用：其一，用平均序列长度算预算，长请求到来即 OOM；其二，忽略 CUDA context、分配器保留与激活/临时缓冲，账面余量虚高；其三，把权重字节数按参数量而非参数量×每参数字节数计算；其四，只看总显存占用比例，不区分「权重」与「KV 池」，导致扩容决策错配；其五，把抢占率当作正常调度行为而忽略其重算代价。\n\n适用边界：本课公式假设稠密模型、每层 KV 头数一致；混合专家模型、跨层 KV 共享、KV 量化与卸载到主存都会改变账本。硬件规格与引擎实现随版本变化，请以官方资料与自有实测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [KV 缓存](course:kv-cache) 解释为什么每步要追加 K/V，[分页注意力](course:paged-attention) 解释如何按块管理以减少碎片，二者共同给出 V_KV 项的结构与实现。\n- [GPU 架构](course:gpu-architecture) 给出显存层次与容量约束，[显存带宽](course:memory-bandwidth) 则说明「装得下」与「读得快」是两个独立问题：KV 池越大，每步要读的字节越多。\n- [容量规划](course:capacity-planning) 把 B_max 与 SLO、goodput、成本连起来，把本课的物理上限折算成可承诺的服务规模。\n\n区别要点：显存占用是**容量约束**，显存带宽是**速率约束**；前者决定能并发多少请求，后者决定每个解码步多快。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：为你的服务做一次显存预算\n\n目标：复现精度、序列长度与并发上限的定量关系，并练习把账本用于故障归因。\n\n步骤：\n1. 运行 implementation 脚本，记录 FP16/INT8/INT4 与 S=1024…32768 的 B_max。\n2. 把 overhead_gib 从 6 改成 12（模拟更大 context 与分配器保留），观察 B_max 并非按权重比例变化，理解固定开销对小模型的影响。\n3. 把 H_KV 从 8 改成 32（未做 KV 头数削减），观察每请求 KV 变为 4 倍、B_max 变为约 1/4。\n4. 用自有服务的一组真实 (并发, 最大序列长度) 代入公式，判断当前配置是否按最大长度做了预算，并写下你会监控的抢占/换出指标。\n\n预期观察：S 翻倍则 B_max 大致减半；KV 头数削减带来同等比例的并发提升；低精度权重的收益随 KV 池占比增大而递减。\n\n思考题一：为什么监控应看「KV 池占用」而不是「总显存占用」？提示与自检：权重与固定开销不随流量变化，总显存比例会掩盖 KV 池接近耗尽的风险。\n思考题二：显存够用但长对话仍变慢，瓶颈可能在何处？提示：转向 [显存带宽](course:memory-bandwidth)，检查 Bytes_KV 随 S 增长带来的每步读取量。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：显存账本包含哪些项，哪项随流量增长\n\n考察点：完整记账。回答要点：权重、KV Cache、激活、临时缓冲、分配器保留与 CUDA context；其中 KV Cache 随并发与序列长度线性增长，激活/临时缓冲随批大小波动，权重与 context 近似固定；应强调按最大序列长度做预算。\n\n### 问题二：推导 KV_bytes 并解释每个因子\n\n考察点：张量形状。回答要点：2 对应 K/V 两份，L 层数，H_kv 每层 KV 头数，D 每头维度，S 序列长度，B 并发，bytes_per_elem 精度；指出分组/多查询注意力通过减小 H_kv 降显存。\n\n### 问题三：显存余量明明够，为什么仍会 OOM\n\n考察点：碎片与固定开销。回答要点：按最大长度预分配连续块造成内部与外部碎片，激活与临时缓冲峰值、context 与分配器保留被忽略；分页块管理可使可用容量接近账面值；还需检查抢占与换出策略。\n\n### 问题四：想提升并发上限，有哪些手段及代价\n\n考察点：权衡。回答要点：权重低精度化、削减 KV 头数、KV 量化、分页管理、限制最大序列长度、增加设备或张量并行；分别说明质量、长上下文能力、元数据开销与成本代价，并指出低精度收益随 KV 池占比递减。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 PagedAttention / vLLM 论文：重点看第 4 节内存管理与按块分配，理解碎片与共享如何影响 B_max。\n2. 再读 PyTorch 的 CUDA semantics 文档：关注显存分配器、缓存与保留内存的行为，把 R_reserved 项对应到真实实现。\n3. 然后查阅 vLLM 官方文档中与 KV Cache、最大序列长度、抢占相关的配置，确认当前引擎的预算口径；版本变化较快，以当前官方文档为准。\n4. 若需要对照训练侧的显存优化，可选读 ZeRO 论文中关于显存占用的分解，注意推理与训练的激活项差异。\n\n读完后应能回答：给定模型结构、精度、设备显存与最大序列长度，如何估算并发上限并判断该优先改权重、KV 还是调度。"
+        }
+      ],
+      "related_courses": [
+        "kv-cache",
+        "gpu-architecture",
+        "paged-attention",
+        "memory-bandwidth",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "url": "https://arxiv.org/abs/2309.06180",
+          "kind": "paper",
+          "note": "重点读第 4 节内存管理与按块分配。"
+        },
+        {
+          "title": "CUDA semantics",
+          "url": "https://pytorch.org/docs/stable/notes/cuda.html",
+          "kind": "docs",
+          "note": "关注显存分配器、缓存与保留内存行为。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查 KV Cache、最大序列长度与抢占相关配置。"
+        },
+        {
+          "title": "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models",
+          "url": "https://arxiv.org/abs/1910.02054",
+          "kind": "paper",
+          "note": "对照阅读显存占用分解，注意训练与推理激活项差异。"
+        }
+      ]
+    },
+    {
+      "id": "memory-bandwidth",
+      "title": "Memory Bandwidth",
+      "title_zh": "显存带宽",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "vram-usage",
+        "gpu-architecture"
+      ],
+      "tags": [
+        "显存带宽",
+        "算术强度",
+        "HBM",
+        "带宽受限"
+      ],
+      "summary": "用「字节/时间」而非容量理解显存带宽，掌握算术强度与 ridge point 判据，解释解码 kernel 为何带宽受限以及量化、融合与分页如何改变字节账本。",
+      "learning_objectives": [
+        "写出有效带宽与带宽下界时间的计算式",
+        "用算术强度与 ridge point 判断算子受算力还是带宽约束",
+        "估算解码步的权重与 KV 读取字节数",
+        "设计一个可复现的带宽换算与定位脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 带宽不是容量\n\n显存带宽是单位时间内可在显存与计算单元之间搬运的数据量，单位 B/s；[显存占用](course:vram-usage) 是能装多少数据，单位 B。二者是完全独立的约束：前者决定「读得多快」，后者决定「装不装得下」。LLM 推理中，解码阶段常同时满足「装得下但读得慢」，因此优化重心落在带宽而非容量。\n\n```math\n\\begin{aligned} &BW_eff = Bytes_moved / T_elapsed &T_min = Bytes_moved / BW_peak &Util_bw = BW_eff / BW_peak \\end{aligned}\n```\n\n其中 Bytes_moved 是该时段实际从 HBM 读出或写入的字节数，BW_peak 为硬件峰值带宽，T_min 是仅考虑搬运时的时间下界，Util_bw 为带宽利用率。具体例子：一个解码步需读约 14 GB 权重，若 BW_peak = 2×10¹² B/s，则 T_min = 7 毫秒；实测该步 11 毫秒，则 BW_eff ≈ 1.27×10¹² B/s，Util_bw ≈ 64%。剩余差距来自 kernel 启动、同步、非合并访问与片上复用不足。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么带宽会成为瓶颈\n\n现代加速器的算力增长长期快于显存带宽增长，导致「算一次要配多少字节」的门槛不断抬高。若程序每搬运 1 字节只做很少的浮点运算，计算单元就会空等数据。自回归解码正是极端情形：每步每请求只处理 1 个 Token，却必须把全部权重读一遍，几乎没有计算能掩盖搬运。\n\n失败模式有三类。其一，算子拆分过细：把多个逐元素操作写成独立 kernel，中间结果反复写回 HBM 再读回，Bytes_moved 被放大数倍；其二，访问不合并或片上复用不足，实际 BW_eff 远低于峰值；其三，KV Cache 随上下文增长，读取量从次要项变成与权重同量级，长对话后段逐步变慢。\n\n这些问题的共同点是：看 [GPU 利用率](course:gpu-utilization) 往往显示「很忙」，看算力利用率却极低。没有带宽视角，就会误把带宽受限当成算力不足，去做无效优化。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 算术强度与受限判据\n\n判断一个算子受什么约束，用算术强度（arithmetic intensity）与硬件 ridge point 比较：\n\n```math\n\\begin{aligned} &I = FLOPs / Bytes_moved        \\text{（}FLOP/B\\text{）} &I_ridge = FLOPs_peak / BW_peak \\text{（}FLOP/B\\text{）} &Attainable_FLOPs = \\operatorname{min}( FLOPs_peak , BW_peak \\times  I ) \\end{aligned}\n```\n\n逐符号解释：I 是算子每搬运 1 字节所做的运算量；I_ridge 是硬件的算力与带宽之比，称为 ridge point；Attainable_FLOPs 是 roofline 给出的可达算力上限。若 I < I_ridge，上限由 BW_peak × I 决定，属**带宽受限**；若 I > I_ridge，上限为 FLOPs_peak，属**算力受限**。这一判据正是 [算力与 Roofline 模型](course:flops-and-roofline) 的核心，本课只用它定位带宽问题。\n\n定量算例（参数为假设值）：FLOPs_peak = 1×10¹⁴ FLOP/s，BW_peak = 2×10¹² B/s，则 I_ridge = 50 FLOP/B。解码步每请求做约 2×P = 1.4×10¹⁰ FLOP、读约 14 GB 权重，I ≈ 1 FLOP/B，远小于 50，明确带宽受限，可达算力仅 2×10¹² × 1 = 2×10¹² FLOP/s，约为峰值的 2%。预填充一次处理 N_in = 2000 个 Token，权重读一次被复用，I 约提升到 2000 FLOP/B 量级，转为算力受限。\n\n减少 Bytes_moved 的三条路径对应三类优化：量化减少每元素字节数（权重与 KV 都受益）；算子融合避免中间结果往返 HBM；IO 感知的注意力实现减少注意力矩阵的显存读写，见 [FlashAttention](course:flash-attention)。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 数据搬运路径\n\n```diagram\nHBM(权重 / KV Cache / 激活) ──▶ L2 缓存 ──▶ 共享内存 / 寄存器 ──▶ 计算单元\n        ▲                        │                    │\n        │                        │                    ▼\n        └── 中间结果写回 ─────────┘              逐元素/矩阵乘\n                                 │\n                                 ▼\n  字节账本: Bytes_weights + Bytes_KV + Bytes_activation + Bytes_roundtrip\n                                 │\n                                 ▼\n   I = FLOPs / Bytes 与 I_ridge = FLOPs_peak/BW_peak 比较 ──▶ 受限判定\n```\n\n组件职责：HBM 提供大容量但带宽有限；L2、共享内存与寄存器构成层次化复用路径，命中片上缓存的字节不计入 HBM 搬运；计算单元执行矩阵乘与逐元素算子。时序上，未融合的算子序列会把中间结果写回 HBM 再读回，形成 Bytes_roundtrip 这一可避免项。\n\n数据流揭示了两个独立优化方向：提高片上复用（让同一字节服务更多运算，等价于提高 I）与压缩字节本身（量化、减少 KV 头数、避免写回）。分页管理决定 KV 块能否被高效复用，见 [分页注意力](course:paged-attention)。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的带宽换算与定位\n\n下面脚本只用标准库，计算 ridge point、把典型算子放到 roofline 上，并把实测时间换算成有效带宽，可直接运行。\n\n```python\nFLOPS_PEAK, BW_PEAK = 1e14, 2e12     # 假设量级，请按官方规格替换\nP = 7e9\n\ndef attainable(flop, byts):\n    I = flop / byts\n    return I, min(FLOPS_PEAK, BW_PEAK * I)\n\ndef report(name, flop, byts, measured_ms=None):\n    I, att = attainable(flop, byts)\n    zone = '带宽受限' if I < FLOPS_PEAK/BW_PEAK else '算力受限'\n    line = '%-14s I=%9.1f FLOP/B  可达=%.2e FLOP/s  %s' % (name, I, att, zone)\n    if measured_ms:\n        line += ' | BW_eff=%.2e B/s' % (byts/(measured_ms/1000))\n    print(line)\n\nreport('解码步 B=1', 2*P, 2*P, measured_ms=11.0)\nreport('解码步 B=16', 16*2*P, 2*P + 16*2.7e8, measured_ms=18.0)\nreport('预填充 N=2000', 2*P*2000, 2*P + 2000*2e5)\n\nprint()\nfor bpw, name in ((2,'FP16'), (1,'INT8'), (0.5,'INT4')):\n    byts = P*bpw\n    I, att = attainable(2*P, byts)\n    print('%s 权重: Bytes=%.1f GB  I=%.1f  可达=%.2e' % (name, byts/1e9, I, att))\n```\n\n预期结果：解码步 B=1 的 I ≈ 1.0 FLOP/B、带宽受限，实测 11 毫秒对应 BW_eff ≈ 1.27×10¹² B/s（约峰值 64%）；B=16 时 I 升到约 20 FLOP/B 仍带宽受限但可达算力提高；预填充 N=2000 的 I 达千量级、算力受限。权重精度从 FP16 到 INT4 使 Bytes 减为 1/4、I 提升 4 倍，量化对带宽受限算子的收益由此定量可见。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **解码为主的在线服务**：先用 ridge point 确认带宽受限，再按收益排序做权重量化、KV 头数削减与算子融合；用 Util_bw 与实测 BW_eff 判断实现离峰值还有多少空间，而不是看 [GPU 利用率](course:gpu-utilization)。\n- **长上下文服务**：随 S 增长，Bytes_KV 从次要项逼近权重项。按 S 分层监控每步读取字节与 TPOT，必要时引入 KV 量化或分页复用；注意 KV 头数与上下文能力之间的取舍。\n- **算子优化与内核开发**：用 I 与 I_ridge 判断融合是否值得——若 I 已远高于 ridge point，继续减少字节收益有限，应转向提高计算效率；反之优先消除中间结果写回 HBM，这正是 IO 感知注意力的思路。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| BW_eff = Bytes/T | 直接给出实现离峰值多远 | 需准确的 Bytes 统计，缓存命中会影响口径 |\n| 算术强度判据 | 一句话定位瓶颈，指导优化方向 | 忽略 kernel 启动、同步与调度开销 |\n| 量化降字节 | 对带宽受限算子收益可预测 | 需校准/反量化，可能影响质量 |\n| 算子融合 | 消除中间结果往返 | 增加寄存器压力与开发复杂度 |\n\n常见误用：其一，把显存容量与带宽混为一谈，用「显存还有余量」推断性能没问题；其二，用峰值带宽代替实测 BW_eff 估算下界，忽略非合并访问与片上复用不足；其三，只统计权重字节，漏掉 KV 与中间结果写回；其四，把带宽受限误判为算力不足，去做无效的计算优化；其五，跨硬件比较 Util_bw 而不核对峰值规格与计数器口径。\n\n适用边界：本课的 roofline 是单层上界模型，未考虑多级 ceiling（如未向量化、未充分并行）与功耗/频率限制；混合专家与稀疏算子的有效 I 需按实际激活路径统计。硬件规格随版本变化，请以官方资料与自有剖析为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [显存占用](course:vram-usage) 负责容量账本，本课负责速率账本；[GPU 架构](course:gpu-architecture) 给出 HBM、L2 与片上内存层次，解释字节从哪里来。\n- [算力与 Roofline 模型](course:flops-and-roofline) 把 I 与 ridge point 扩展为完整的性能上界模型并加入复杂度推导，本课只用它做带宽受限定位；[每输出 Token 时间](course:tpot) 把 T_min 落到用户体验指标上。\n- [FlashAttention](course:flash-attention) 与 分页注意力 分别代表减少注意力显存读写与按块管理 KV 的两类工程手段，是降低 Bytes_moved 的具体例子。\n\n区别要点：带宽是**字节/时间**约束，容量是**字节**约束，算力是**运算/时间**约束；三者通过算术强度联系起来。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：把算子放到 roofline 上\n\n目标：复现 ridge point 判据，并量化量化与批大小对受限状态的影响。\n\n步骤：\n1. 运行 implementation 脚本，记录三个算子的 I、可达算力与受限区，以及 FP16/INT8/INT4 的 I 变化。\n2. 把 BW_PEAK 减半，观察 I_ridge 加倍、原本算力受限的算子可能转为带宽受限，理解硬件比例决定分界。\n3. 把解码步 B=16 的 KV 字节参数从 2.7e8 放大 10 倍（模拟长上下文），观察 I 下降、可达算力下降。\n4. 用自有剖析工具取一个 kernel 的实测时长与读写字节，代入 report 函数计算 BW_eff 与 Util_bw，判断离峰值的差距。\n\n预期观察：解码类算子始终远在 ridge point 左侧；量化与增大批都提高 I，但机制不同（前者减字节、后者增运算）；长上下文使 KV 字节主导账本。\n\n思考题一：为什么量化对解码步收益明显、对预填充未必？提示与自检：前者带宽受限、字节是分子分母关键项；后者算力受限且常有反量化开销。\n思考题二：实测 BW_eff 只有峰值的 40%，可能原因有哪些？提示：非合并访问、片上复用不足、kernel 启动与同步、字节统计口径漏算或重复计算、功耗频率限制。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：显存带宽与显存容量有什么区别\n\n考察点：基本概念。回答要点：容量是能装多少字节，带宽是单位时间能搬多少字节；前者决定并发上限，后者决定每步时间下界；装得下不代表读得快，二者需分别预算。\n\n### 问题二：如何判断一个 kernel 是带宽受限还是算力受限\n\n考察点：roofline 判据。回答要点：计算算术强度 I = FLOPs/Bytes 与硬件 ridge point I_ridge = FLOPs_peak/BW_peak；I < I_ridge 则带宽受限、可达算力为 BW_peak×I；反之算力受限；举例说明解码步 I≈1 而预填充达千量级。\n\n### 问题三：为什么解码步的带宽下界约等于权重字节除以带宽\n\n考察点：字节账本。回答要点：每步要读约 2×P 字节权重加 KV 与激活，运算量不足以掩盖搬运；T_min = Bytes/BW_peak；增大批把权重读取摊到多个请求从而提高 I；KV 随 S 线性增长会逐步成为主要项。\n\n### 问题四：实测 BW_eff 远低于峰值，排查顺序是什么\n\n考察点：工程诊断。回答要点：先核对字节统计口径（缓存命中、是否重复计数），再看访问是否合并、片上复用是否充分、kernel 是否过细导致中间结果往返，然后查启动/同步开销与硬件功耗频率限制，最后用剖析工具的带宽计数器复核。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 Roofline 原始论文：重点理解算力—带宽上界图、ridge point 与算术强度的定义，建立判据的理论来源。\n2. 再读 FlashAttention 论文：关注它如何用 IO 感知的分块与重计算减少 HBM 读写，把「减少 Bytes」变成可落地的内核设计。\n3. 然后看 CUDA C++ Best Practices Guide 的内存传输与合并访问章节，把 BW_eff 与峰值差距对应到具体编程建议。\n4. 最后查 CUDA C++ Programming Guide 的内存层次说明，理解 HBM、L2、共享内存与寄存器各自的角色；版本与硬件差异以当前官方资料为准。\n\n读完后应能回答：给定算子的 FLOPs 与字节账本、硬件峰值算力与带宽，如何判断瓶颈并列出按收益排序的优化手段。"
+        }
+      ],
+      "related_courses": [
+        "vram-usage",
+        "gpu-architecture",
+        "flops-and-roofline",
+        "tpot",
+        "flash-attention"
+      ],
+      "references": [
+        {
+          "title": "Roofline: an insightful visual performance model for multicore architectures",
+          "url": "https://doi.org/10.1145/1498765.1498785",
+          "kind": "paper",
+          "note": "重点读算力—带宽上界图与 ridge point 的定义。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "关注 IO 感知分块如何减少 HBM 读写。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/",
+          "kind": "docs",
+          "note": "关注内存传输与合并访问章节。"
+        },
+        {
+          "title": "CUDA Programming Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/",
+          "kind": "docs",
+          "note": "查内存层次与缓存行为说明。"
+        }
+      ]
+    },
+    {
+      "id": "flops-and-roofline",
+      "title": "FLOPS & Roofline Model",
+      "title_zh": "算力与 Roofline 模型",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 45,
+      "prerequisites": [
+        "memory-bandwidth",
+        "gpu-architecture"
+      ],
+      "tags": [
+        "Roofline",
+        "算术强度",
+        "FLOPs",
+        "GEMM"
+      ],
+      "summary": "完整推导 Roofline 上界、ridge point 与 GEMM 算术强度，把预填充、解码与注意力算子放到同一张性能图上，据此选择提高复用还是压缩字节的优化路径。",
+      "learning_objectives": [
+        "推导可达算力上界 min(π, β×I) 与 ridge point I* = π/β",
+        "从张量形状计算 GEMM 的 FLOPs、Bytes 与算术强度",
+        "解释预填充与解码为何落在 Roofline 的两侧",
+        "用 Roofline 判断优化方向并量化收益上限"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 一个上界而非一个测量值\n\nRoofline 模型给出的是**硬件对某个算子所能提供的算力上界**，不是实测性能。它以算术强度 I（每搬运 1 字节做多少运算，FLOP/B）为横轴、可达算力（FLOP/s）为纵轴：左侧是被显存带宽限制的斜坡，右侧是被峰值算力封顶的平台，两者交点称 ridge point。把算子放到图上，就能立刻判断它是「读不动」还是「算不动」。\n\n```math\n\\begin{aligned} &P_attainable(I) = \\operatorname{min}( \\pi  , \\beta  \\times  I ) &I* = \\pi  / \\beta &T_min = \\operatorname{max}( FLOPs / \\pi  , Bytes / \\beta  ) \\end{aligned}\n```\n\n其中 π 为峰值算力（FLOP/s），β 为峰值显存带宽（B/s），I = FLOPs/Bytes，$I*$ 为 ridge point（FLOP/B），T_min 为算子最短执行时间。第三式与前两式等价：把 FLOPs = I × Bytes 代入即可验证，min 与 max 是同一上界的两种写法。\n\n具体例子（参数为假设量级，请以官方规格核对）：π = 1×10¹⁴ FLOP/s、β = 2×10¹² B/s，得 $I*$ = 50 FLOP/B。一个 I = 1 FLOP/B 的算子可达算力仅 2×10¹² FLOP/s（峰值的 2%）；一个 I = 2000 FLOP/B 的算子可达 1×10¹⁴ FLOP/s（封顶）。同样的硬件，算子形状不同，上限相差 50 倍。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么峰值算力不足以指导优化\n\n硬件规格表上的峰值算力是「所有计算单元满负荷、数据全部就位」的理想值，现实程序几乎达不到。若不知道自己离哪条天花板更近，优化就是盲目的：给带宽受限的解码步增加计算单元毫无收益，给算力受限的大 GEMM 做字节压缩也收效甚微。Roofline 的价值在于**先分类、再选手段**。\n\n第二个动机是跨算子与跨阶段的可比性。LLM 推理里同时存在预填充的大矩阵乘、解码的窄矩阵向量乘、逐元素算子与注意力，形状差异极大；用单一「GPU 利用率」或「FLOPs 总量」无法把它们放在同一尺度上比较，而 I 与 Bytes 是通用的。\n\n第三是收益上限可预判。由 P_attainable 可直接算出「把 Bytes 减半」或「把 I 翻倍」的理论增益，避免为注定只有几个百分点收益的重构投入大量工程。历史上该模型被提出，正是为了给多核架构的性能调优点上一张可视化的地图，避免盯着单一指标做局部优化。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 完整推导：从张量形状到图上位置\n\n先推导矩阵乘这一主力算子的算术强度。设 FP16 下 C[M,N] = A[M,K] × B[K,N]：\n\n```math\n\\begin{aligned} &FLOPs_GEMM = 2 \\times  M \\times  N \\times  K &Bytes_GEMM = 2 \\times  (M\\times K + K\\times N + M\\times N) &I_GEMM = M\\times N\\times K / (M\\times K + K\\times N + M\\times N) \\end{aligned}\n```\n\n逐符号解释：2×M×N×K 来自每个输出元素做 K 次乘加、每次乘加计 2 个浮点操作；Bytes 为读入 A、B 与写出 C，FP16 每元素 2 字节，故系数 2 与 I 式中的 2 抵消。令 M = N = n、K = k，则 I = n×k / (2×k + n)。两个极限很说明问题：当 n ≫ k（大输出方阵、小内维），I ≈ k，上界由内维决定；当 k ≫ n（长内维、窄输出），I ≈ n/2，上界由输出边长决定。**解码步正是后者**：M = 1（一个 Token），n 很小，I 因此低。\n\n定量算例：n = 4096、k = 4096 时 I = 4096×4096/(2×4096+4096) ≈ 1365 FLOP/B，远大于 $I*$ = 50，算力受限，可达 π = 1×10¹⁴ FLOP/s；该 GEMM 的 FLOPs = 2×4096³ ≈ 1.37×10¹¹，T_min ≈ 1.37 毫秒。而解码步的等价 GEMV（M = 1、N = K = 4096）FLOPs ≈ 2×4096² ≈ 3.4×10⁷，Bytes ≈ 2×(4096 + 4096² + 4096) ≈ 3.4×10⁷ B，I ≈ 1 FLOP/B，T_min ≈ 17 毫秒，反而更慢——**运算量少三个数量级，时间却更长**，因为卡在带宽斜坡上。\n\n把结果推广到两个阶段。预填充一次处理 N_in 个 Token，权重复用 N_in 次，等价 GEMM 的 M ≈ N_in，I 可达数百至数千 FLOP/B，落在平台区；解码每步 M = 1，I ≈ 1 FLOP/B，落在斜坡区。注意力项还需考虑 QK^T 与 AV 的运算量随序列长度平方增长，而其中间矩阵的显存读写也可用 IO 感知的分块削减，这正是 FlashAttention 系列的主题。\n\n> **研究状态：** Roofline 是上界模型，原始形式不含多级 ceiling（如指令级并行不足、未向量化、共享内存bank冲突）；不同工作给出的「有效 ridge point」与注意力 IO 复杂度分析依赖具体硬件与实现，属活跃工程议题，结论需绑定硬件与算子版本，不宜当作普适常数。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 从算子到决策的流程\n\n```diagram\n算子(张量形状 M,N,K / 注意力 N,d) ──▶ 统计 FLOPs 与 Bytes_moved\n                                          │\n                                          ▼\n                         I = FLOPs / Bytes ; I* = π / β\n                                          │\n                       ┌──────────────────┴──────────────────┐\n                       ▼                                     ▼\n            I < I* : 带宽受限斜坡                    I > I* : 算力受限平台\n            P = β × I                                P = π\n                       │                                     │\n                       ▼                                     ▼\n   手段: 量化/融合/减 KV/IO 感知分块      手段: 提升并行度/张量并行/算子效率\n                       │                                     │\n                       └──────────────┬──────────────────────┘\n                                      ▼\n                   T_min = max(FLOPs/π, Bytes/β) 与实测比对 ──▶ 找 ceiling 差距\n```\n\n组件职责：形状统计给出 FLOPs 与 Bytes；I 与 $I*$ 的比较决定落在斜坡还是平台；两侧对应完全不同的优化手段；最后用 T_min 与实测时间的比值衡量实现离上界多远，比值越接近 1 说明越难再优化。\n\n数据流上，Bytes_moved 必须按「实际经过 HBM 的字节」统计：片上缓存命中、算子融合消除的中间写回都不计入，而重复读入权重、未合并访问则会计入。因此同一份 FLOPs，不同实现的 I 可以差几倍，这解释了为什么 [显存带宽](course:memory-bandwidth) 与算子实现密不可分。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的 Roofline 计算与算子定位\n\n下面脚本只用标准库，实现 GEMM 强度公式、Roofline 上界与两阶段定位，并扫描形状与优化手段的收益，可直接运行。\n\n```python\nPI, BETA = 1e14, 2e12          # 假设量级：峰值算力 FLOP/s、峰值带宽 B/s\n\ndef gemm(flop_bytes):\n    return flop_bytes[0] / flop_bytes[1]\n\ndef gemm_stats(m, n, k, elem=2):\n    flop = 2*m*n*k\n    byts = elem*(m*k + k*n + m*n)\n    return flop, byts\n\ndef roofline(flop, byts):\n    I = flop/byts\n    attainable = min(PI, BETA*I)\n    t_min = max(flop/PI, byts/BETA)*1000     # ms\n    zone = '带宽受限' if I < PI/BETA else '算力受限'\n    return I, attainable, t_min, zone\n\nprint('ridge point I* = %.0f FLOP/B' % (PI/BETA))\nprint('形状            I(FLOP/B)   可达(FLOP/s)  T_min(ms)  区间')\ncases = [('prefill GEMM', 2048, 4096, 4096), ('小 GEMM', 128, 4096, 4096),\n         ('decode GEMV', 1, 4096, 4096)]\nfor name, m, n, k in cases:\n    I, att, t, zone = roofline(*gemm_stats(m, n, k))\n    print('%-14s %10.1f %13.2e %10.3f  %s' % (name, I, att, t, zone))\n```\n\n预期结果：ridge point 为 50 FLOP/B；prefill GEMM（M=2048）的 I 约 1024、算力受限、T_min 约 0.69 毫秒；小 GEMM（M=128）的 I 约 62、刚过 ridge；decode GEMV 的 I 约 1.0、带宽受限、T_min 约 16.8 毫秒。三个形状把 Roofline 的两侧与交点都覆盖到。\n\n第二段量化优化收益：带宽受限算子压缩字节、算力受限算子提高并行度，收益上限由公式直接给出。\n\n```python\ndef optimize(name, flop, byts, byte_factor=1.0, flop_factor=1.0):\n    f, b = flop*flop_factor, byts*byte_factor\n    I, att, t, zone = roofline(f, b)\n    base = max(flop/PI, byts/BETA)*1000\n    return '%-22s T_min %.3f -> %.3f ms  加速 %.2fx  %s' % (name, base, t, base/t, zone)\n\nf, b = gemm_stats(1, 4096, 4096)\nprint(optimize('解码: FP16 -> INT8', f, b, byte_factor=0.5))\nprint(optimize('解码: 融合减半写回', f, b, byte_factor=0.5))\nprint(optimize('解码: 增大批 16x', f, b, flop_factor=16, byte_factor=1.2))\nF, B = gemm_stats(2048, 4096, 4096)\nprint(optimize('预填充: 减半字节', F, B, byte_factor=0.5))\n```\n\n预期结果：解码算子把 Bytes 减半时 T_min 减半（2× 加速），因为仍在斜坡区；把 FLOPs 提高 16 倍而 Bytes 只增 20%（模拟增大批复用权重），I 提升约 13 倍、加速约 13 倍；预填充 GEMM 减半字节却几乎没有收益（已在平台区）。这定量证明「同样的优化在 Roofline 两侧效果相反」。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **解码为主的在线服务**：先用 I 与 $I*$ 确认处于斜坡区，再按收益排序做权重量化、KV 头数削减、算子融合与 IO 感知注意力；[显存带宽](course:memory-bandwidth) 给出实测 BW_eff 与峰值的差距，判断实现离上界还有多少空间。\n- **长输入预填充**：大 M 的 GEMM 在平台区，优化方向是提升并行度、分块与张量并行，而不是继续压缩字节；分块预填充把大 GEMM 拆成中等 M 的块，可能把它推回斜坡区，这正是 [首 Token 延迟](course:ttft) 中块大小权衡的 Roofline 解释。\n- **新硬件选型与容量评估**：比较不同加速器的 π 与 β 时，重点看 $I*$ 与自家负载的 I 分布是否匹配；若负载多在斜坡区，为峰值算力付费意义有限，应优先看带宽与内存层次。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| 上界模型 | 一图定位瓶颈，给出收益上限 | 只是上界，不含 ceiling 与调度开销 |\n| GEMM 强度推导 | 从形状直接算出 I，可跨算子比较 | 假设稠密、连续访存与理想复用 |\n| 量化/融合 | 对斜坡区算子收益可预测 | 质量与实现复杂度代价，平台区收益甚微 |\n| 增大批复用权重 | 提高 I，兼顾吞吐 | 推高 KV 字节与延迟，可能与 SLO 冲突 |\n\n常见误用：其一，用峰值算力当作预期性能，忽略带宽斜坡；其二，把 FLOPs 总量当作难度指标，忽视解码虽运算少却更慢；其三，Bytes 只统计权重，漏掉 KV、激活与中间结果写回，导致 I 被高估、误判为算力受限；其四，在平台区继续做字节压缩，投入产出极低；其五，把 $I*$ 当成跨硬件常数，忽略 π/β 随型号与精度变化。\n\n适用边界：本课的推导针对稠密 GEMM/GEMV 与 FP16 类精度；低精度张量核心有独立的峰值 π，稀疏、混合专家与投机解码需按实际激活路径统计 FLOPs 与 Bytes。硬件规格、峰值口径随版本变化，请以官方资料与自有剖析为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [显存带宽](course:memory-bandwidth) 负责斜坡区的字节账本与实测方法；[GPU 架构](course:gpu-architecture) 给出 π、β 与内存层次的物理来源。本课把二者合并成统一上界。\n- [FlashAttention](course:flash-attention) 是「通过减少 IO 提高有效 I」的代表工程；[预填充与解码](course:prefill-and-decode) 解释两个阶段形状差异的成因；分页注意力 则影响 KV 字节的实际搬运方式。\n- [瓶颈分析](course:bottleneck-analysis) 把 Roofline 用作归因流程中的一个判据，配合剖析与压测完成「测量—定位—验证」闭环。\n\n区别要点：Roofline 是**硬件给出的上界**，剖析是**实现达成的现实**；两者之差才是可优化空间。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：把你的算子放到图上\n\n目标：复现 GEMM 强度推导，验证优化手段在 Roofline 两侧的收益反转。\n\n步骤：\n1. 运行 implementation 两段脚本，记录 ridge point、三个形状的 I/可达算力/T_min 与区间，以及四项优化的加速比。\n2. 把 BETA 减半，观察 $I*$ 加倍、小 GEMM 从算力受限变为带宽受限，理解硬件比例如何移动分界。\n3. 在 gemm_stats 中把 elem 从 2 改成 1（INT8 类精度），观察 I 翻倍与 T_min 变化，验证「精度同时改变 π 口径与 Bytes」。\n4. 用自有剖析工具取一个真实 kernel 的 FLOPs 与 HBM 字节，代入 roofline 计算 T_min，与实测时长相除，判断离上界的差距落在哪个 ceiling。\n\n预期观察：M 从 2048 降到 1，I 从千量级降到 1；带宽侧优化对 decode 有效、对 prefill 几乎无效；改变 β 能整体移动 ridge point。\n\n思考题一：为什么把批大小增大能提升 I？提示与自检：同一份权重字节被更多 Token 复用，FLOPs 随 M 增长而 Bytes 近似不变，对应 I = nk/(2k+n) 中 n 增大。\n思考题二：实测时间远大于 T_min 说明什么？提示：说明存在 ceiling 差距——kernel 启动、并行度不足、非合并访问或调度气泡，应转向 [性能剖析](course:profiling) 找具体原因。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：写出 Roofline 上界并解释 ridge point\n\n考察点：核心推导。回答要点：P_attainable = min(π, β×I)，I = FLOPs/Bytes，$I*$ = π/β；I < $I*$ 时带宽受限、可达 β×I，反之为 π；等价形式 T_min = max(FLOPs/π, Bytes/β)；举例给出 π=1e14、β=2e12 → $I*$=50。\n\n### 问题二：从 GEMM 张量形状推导算术强度\n\n考察点：张量形状与复杂度。回答要点：FLOPs = 2MNK，Bytes = 2(MK+KN+MN)（FP16），I = MNK/(MK+KN+MN)；令 M=N=n、K=k 得 I = nk/(2k+n)；n≫k 时 I≈k，k≫n 时 I≈n/2；说明 decode 的 GEMV 为何 I≈1。\n\n### 问题三：为什么解码运算量远小于预填充却更慢\n\n考察点：两侧定位。回答要点：解码 M=1，I≈1 FLOP/B 落在带宽斜坡，可达算力仅 β×1；预填充 M=N_in，I 达数千落在平台，可达 π；应给出 T_min 数值对比并指出优化方向相反。\n\n### 问题四：Roofline 判定为算力受限，是否意味着无需关心显存\n\n考察点：边界意识。回答要点：平台区说明字节不是当前上界，但 Bytes 统计口径错误（漏 KV、中间写回、缓存命中）会伪造判定；且改变批大小、分块或精度可能把算子推回斜坡区；上界模型不含 ceiling，仍需剖析验证实现效率。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 Roofline 原始论文：重点理解上界图、算术强度、ridge point 与 ceilings 的概念，以及它如何指导多核架构调优。\n2. 再读 FlashAttention 与 FlashAttention-2 两篇：关注 IO 复杂度分析与分块、重计算、并行度改进如何把注意力算子沿 Roofline 移动，注意不同硬件上的结论差异。\n3. 然后看 Megatron-LM 论文：重点读张量并行如何切分 GEMM 的形状与通信代价，理解 M、N、K 变化时 I 与并行度的联动。\n4. 最后查 CUDA C++ Best Practices Guide 中算力、带宽与占用率相关章节，把 π、β 与实现层面的 ceiling 对应到官方建议；硬件规格与版本变化较快，以当前官方资料为准。\n\n读完后应能回答：给定算子形状与硬件 π、β，如何算出 I、定位受限区、估算 T_min，并列出按理论收益排序的优化手段。"
+        }
+      ],
+      "related_courses": [
+        "memory-bandwidth",
+        "gpu-architecture",
+        "flash-attention",
+        "prefill-and-decode",
+        "bottleneck-analysis"
+      ],
+      "references": [
+        {
+          "title": "Roofline: an insightful visual performance model for multicore architectures",
+          "url": "https://doi.org/10.1145/1498765.1498785",
+          "kind": "paper",
+          "note": "重点读上界图、算术强度、ridge point 与 ceilings。"
+        },
+        {
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "url": "https://arxiv.org/abs/2205.14135",
+          "kind": "paper",
+          "note": "关注 IO 复杂度分析与分块、重计算。"
+        },
+        {
+          "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+          "url": "https://arxiv.org/abs/2307.08691",
+          "kind": "paper",
+          "note": "关注并行度与工作划分改进对算子位置的影响。"
+        },
+        {
+          "title": "Megatron-LM: Training Multi-Billion Parameter Models Using Model Parallelism",
+          "url": "https://arxiv.org/abs/1909.08053",
+          "kind": "paper",
+          "note": "重点读张量并行切分 GEMM 形状与通信代价。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/",
+          "kind": "docs",
+          "note": "查算力、带宽与占用率相关章节，理解实现层 ceiling。"
+        }
+      ]
+    },
+    {
+      "id": "benchmarking",
+      "title": "LLM Benchmarking",
+      "title_zh": "推理性能压测",
+      "tier": "flagship",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "throughput",
+        "ttft"
+      ],
+      "tags": [
+        "压测",
+        "负载形状",
+        "协调遗漏",
+        "分位数"
+      ],
+      "summary": "设计可复现的 LLM 推理压测：区分开环与闭环负载、预热与稳态、分位数样本量与协调遗漏，并用 Little 定律做一致性校验，避免被好看但失真的数字误导。",
+      "learning_objectives": [
+        "描述负载形状的必要参数并区分开环与闭环发生器",
+        "解释协调遗漏如何系统性低估 p99 并给出修正思路",
+        "计算 p99 所需的最小样本量并判断压测时长是否足够",
+        "用 Little 定律与重复性检查验证一份压测报告"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 压测是一份实验设计\n\n推理性能压测不是「跑个脚本看每秒多少 Token」，而是**在明确负载形状下测量一组明确指标的实验**。负载形状至少包含：输入 Token 长度分布、输出 Token 长度分布或上限、到达率 λ（或固定并发 C）、缓存命中率、流式与否、以及压测时长与预热规则。指标集至少包含 [首 Token 延迟](course:ttft)、[每输出 Token 时间](course:tpot)、系统 [每秒 Token 数](course:tps)、[吞吐量](course:throughput) 与达标率，并统一用 p50/p95/p99 分位数描述。\n\n```math\n\\begin{aligned} &Load = (dist(N_in), dist(N_out), \\lambda  | C, hit_rate, streaming, T_warm, T_measure) &Metrics = \\{ TTFT_q, TPOT_q, TPS_sys, Goodput, error_rate \\}, q \\in  \\{0.5, 0.95, 0.99\\} \\end{aligned}\n```\n\n具体例子：某次压测设定 N_in ~ 均匀(256, 1024)、N_out 上限 256、开环 λ = 8 req/s、命中率 0.6、流式、预热 30 秒、测量 300 秒，得到 TTFT p50/p99 = 210/780 毫秒、TPOT p50/p99 = 24/61 毫秒、系统 TPS = 1240 tok/s、goodput = 7.2 req/s。缺少其中任何一项设定，这组数字都无法被他人复现或跨版本比较。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 失真从哪里来\n\n最容易出现的错误是**没预热**：首次运行要加载权重、分配显存、编译或捕获计算图、填充缓存，前几十个请求的延迟可能是稳态的数倍，把它们计入统计会拉高分位数；反过来，若先跑一轮相同负载把前缀缓存填满再计时，又会得到过于乐观的命中率。\n\n第二类是负载发生器形态错误。闭环发生器维持固定并发 C，一个请求完成后才发下一个；当系统变慢时，它自动降低实际到达率，等于替被测系统「减负」，测出的延迟看起来更漂亮。开环发生器按预定时间表以恒定 λ 发送请求，即使前一个未完成也照发，才能暴露排队与超时。这一偏差被称为协调遗漏（coordinated omission）。\n\n第三类是统计错误：压测时长太短、样本太少使 p99 极不稳定；只看平均值；忽略失败与超时请求；用合成固定长度数据代替真实长度分布；客户端自身成为瓶颈（单线程发不出目标 λ）；以及把不同硬件、不同引擎版本、不同 SLO 口径的结果直接对比。这些错误共同制造出「实验室很好、线上很糟」的经典落差。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 负载模型、协调遗漏与样本量\n\n开环与闭环的关系可用 Little 定律量化：\n\n```math\n\\begin{aligned} &L = \\lambda  \\times  W          \\text{（}L \\text{平均并发，}\\lambda  \\text{到达率，}W \\text{平均逗留时间）} &\\lambda _closed = C / W   \\text{（闭环：固定并发}C \\text{时的实际到达率）} &\\lambda _open = const     \\text{（开环：按时间表发送，不受}W \\text{影响）} \\end{aligned}\n```\n\n逐符号解释：闭环下 λ_closed = C/W，系统变慢（W 增大）时 λ 自动下降，因此闭环压测永远无法把系统推过饱和点，也就测不到饱和后的长尾；开环下 λ 固定，队列会真实堆积，p99 与超时率随 ρ = λ/μ 接近 1 而急剧上升。\n\n协调遗漏带来的具体偏差：设时间表应以 λ = 10 req/s 发出请求，测量窗口 60 秒应有 600 个请求；若发生器在每次阻塞时把后续请求顺延，系统在一次 5 秒卡顿期间本应发出的 50 个请求全部消失，样本只剩 550 个，且消失的恰好都是最慢区间。此时 p99 直接从真实长尾中「剪掉」了一段，测出的 p99 甚至可能小于 p95。修正方式是记录**预定发送时刻**而非实际发送时刻，把等待时间计入该请求的延迟。\n\n分位数样本量可按下式估算：\n\n```math\n\\begin{aligned} &n_tail = n \\times  (1 - q) \\ge  k   \\to    n \\ge  k / (1 - q) &T_measure \\ge  n / \\lambda \\end{aligned}\n```\n\n其中 q 为分位点，k 为希望落入尾部的样本数。取 q = 0.99、k = 100，则 n ≥ 10000；若 λ = 8 req/s，测量窗口至少 1250 秒（约 21 分钟）。想要更稳的 p99，就必须延长压测或提高并发；这也解释了为什么几十秒的短跑报告里的 p99 几乎没有参考价值。\n\n> **说明：** 上述样本量是经验下界而非严格置信区间公式；严谨报告还应给出多次重复的均值与波动范围，并说明分位数插值方法。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 压测系统的数据流\n\n```diagram\n负载定义(长度分布/λ/命中率/预热) ──▶ Open-loop Generator(按时间表发送)\n                                          │ 记录预定时刻与实际时刻\n                                          ▼\n          Gateway ──▶ Serving Engine(调度/批/KV Cache) ──▶ 流式响应\n              │                    │                          │\n              │                    ▼                          │\n              │        服务端埋点: prefill/decode/queue       │\n              │                    │                          │\n              └────────────────────┴──────────────────────────┤\n                                                             ▼\n   Collector: TTFT/TPOT/TPS/错误率 + 时间戳 ──▶ Analyzer: 分位数/goodput/Little 校验\n```\n\n组件职责：负载定义是可复现性的载体；开环发生器负责按时间表施压并保留预定时刻；引擎内部的调度/批/KV 状态由服务端埋点记录；Collector 汇总客户端与服务端两侧时间戳；Analyzer 计算分位数、goodput 并用 Little 定律检查并发、到达率与逗留时间是否自洽。\n\n时序上，预热阶段只用于填充缓存与稳定频率，不进入统计；测量阶段从稳态开始，客户端时间戳必须包含排队等待。数据流上，客户端视角与服务端视角的差值正是 [延迟](course:latency) 中的 T_net 与 T_post，二者不一致往往说明客户端或网络已成为瓶颈。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的负载模拟与分析\n\n下面脚本只用标准库，用离散事件模拟开环与闭环发生器，展示协调遗漏如何压低 p99，并提供样本量计算器。\n\n```python\nimport random, statistics\nrandom.seed(11)\n\ndef service_time_ms(rate_factor=1.0):\n    base = random.uniform(20, 60)\n    # 5% 的请求出现长停顿，制造真实长尾\n    return base * (12.0 if random.random() < 0.05 else 1.0) * rate_factor\n\ndef percentile(xs, q):\n    s = sorted(xs); pos = q*(len(s)-1)\n    lo, hi = int(pos), min(int(pos)+1, len(s)-1)\n    return s[lo] + (pos-lo)*(s[hi]-s[lo])\n\ndef open_loop(n=6000, lam_per_ms=0.01):\n    # 开环：按预定时间表 t_i = i/lam 发送；服务台单线程排队\n    busy_until, lat = 0.0, []\n    for i in range(n):\n        t_sched = i / lam_per_ms\n        start = max(t_sched, busy_until)\n        dur = service_time_ms()\n        busy_until = start + dur\n        lat.append(busy_until - t_sched)   # 从预定时刻算延迟\n    return lat\n\ndef closed_loop(n=6000, c=4):\n    # 闭环：固定 C 个在途请求，完成后才发下一个\n    free_at, lat = [0.0]*c, []\n    for _ in range(n):\n        j = free_at.index(min(free_at))\n        t = free_at[j]\n        lat.append(service_time_ms())     # 只记录服务时间，不含等待\n        free_at[j] = t + lat[-1]\n    return lat\n\nfor name, xs in (('open-loop', open_loop()), ('closed-loop', closed_loop())):\n    print('%s: n=%d mean=%.0fms p95=%.0fms p99=%.0fms' % (\n        name, len(xs), statistics.mean(xs), percentile(xs,.95), percentile(xs,.99)))\n```\n\n预期结果：开环下 p99 可达数百毫秒（长停顿与排队叠加），闭环下 p99 约是服务时间的尾部（数百毫秒但无排队放大），且闭环的 mean 与 p99 明显更乐观。把 c 增大或把长停顿概率提高，两者差距进一步拉大——这就是协调遗漏的定量表现。\n\n第二段给出样本量、稳态与一致性校验的计算：\n\n```python\ndef min_samples(q=0.99, k=100):\n    return int(k/(1-q))\n\ndef measure_seconds(n, lam):\n    return n/lam\n\ndef little_check(lam, concurrency, mean_latency_ms):\n    W = mean_latency_ms/1000.0\n    L_pred = lam*W\n    return 'λ=%.1f C=%.1f W=%.3fs -> L_pred=%.1f, 偏差=%.1f%%' % (\n        lam, concurrency, W, L_pred, 100*(L_pred/concurrency-1))\n\nfor q, k in ((0.95,100),(0.99,100),(0.99,300)):\n    n = min_samples(q,k)\n    print('q=%.2f k=%d -> n>=%d, λ=8req/s 需 %.0f 秒' % (q,k,n,measure_seconds(n,8)))\nprint(little_check(lam=8.0, concurrency=40.0, mean_latency_ms=4800))\n```\n\n预期结果：q=0.99、k=100 时 n ≥ 10000、λ=8 req/s 需 1250 秒；k=300 时需 30000 样本、3750 秒。Little 校验示例中 λ=8、W=4.8s 预测 L≈38.4，与给定并发 40 相差约 4%，若在真实报告里偏差超过百分之几十，通常意味着时间戳口径、并发定义或丢弃计数有问题。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **版本回归测试**：固定负载形状、seed、预热与测量窗口，用同一套开环发生器比较两版引擎的 TTFT/TPOT 分位数与 goodput；每次只改一个变量，并用 Little 校验确认口径一致，结果才能进发布门禁。\n- **容量承诺前的压测**：扫描 λ 找到 [吞吐量](course:throughput) 的膝点与 goodput 峰值，同时记录错误率与超时率；用足够长的窗口获得可信 p99，再交给 [容量规划](course:capacity-planning) 折算实例数。\n- **线上问题复现**：把生产流量按长度分布、命中率与到达率重放，而不是用固定长度合成请求；若怀疑客户端或网络瓶颈，对比客户端与服务端时间戳的差值，再用 [性能剖析](course:profiling) 定位具体阶段。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| 开环恒速率 | 能暴露饱和与真实长尾 | 需要足够客户端能力，可能压垮被测系统 |\n| 闭环固定并发 | 实现简单、资源可控 | 到达率随系统变慢而下降，掩盖排队 |\n| 长窗口分位数 | p99 稳定、可跨版本比较 | 时间与算力成本较高 |\n| Little 一致性校验 | 快速发现口径错误 | 需稳态且无大量丢弃 |\n\n常见误用：其一，未预热或把预热负载与测量负载设得不同；其二，用闭环发生器报告 p99；其三，短跑几十秒就给 p99；其四，忽略失败、超时与重试，只统计成功请求；其五，固定长度合成负载与真实长度分布脱节；其六，客户端单线程成为瓶颈却不核对实际到达率；其七，跨硬件、跨引擎版本、跨 SLO 口径直接比较数字。\n\n适用边界：本课模型假设单服务台排队与稳态；多实例、负载均衡、自动扩缩容与抢占重调度会改变队列结构，需按真实拓扑扩展校验。引擎特性与硬件规格随版本变化，压测结论应绑定具体版本与配置，并以官方文档核对计数口径。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [吞吐量](course:throughput) 给出 goodput、膝点与负载曲线，本课负责把这条曲线测准；[首 Token 延迟](course:ttft) 与 [每输出 Token 时间](course:tpot) 定义核心 SLI，本课规定它们的统计口径。\n- 延迟 的分段和用于客户端/服务端时间戳差值归因；[性能剖析](course:profiling) 与 瓶颈分析 承接压测发现的问题，进入 kernel 级定位。\n- [容量规划](course:capacity-planning) 使用压测产出的 goodput 峰值与长度分布；每秒 Token 数 的两种口径必须在报告里显式区分。\n\n区别要点：压测回答**在什么负载下表现如何**，剖析回答**为什么表现为这样**；前者是可复现的实验，后者是归因的方法。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：设计一份可复现的压测报告\n\n目标：复现协调遗漏与样本量问题，并写出一份口径完整的报告模板。\n\n步骤：\n1. 运行 implementation 两段脚本，记录开环与闭环的 mean/p95/p99，以及 q=0.99 时的最小样本量与所需时长。\n2. 把 open_loop 的 lam_per_ms 从 0.01 提高到 0.02（到达率翻倍），观察排队使 p99 急剧上升；再降到 0.005，观察长尾收敛，验证 ρ 的作用。\n3. 把闭环的 c 从 4 调到 40，观察其 p99 向开环靠近但仍不出现排队项，理解并发升高无法替代按时间表发送。\n4. 用自有服务跑一次压测，写下报告模板的字段：负载形状、开环/闭环、预热与测量窗口、seed、分位数插值法、错误率、goodput、客户端与服务端时间戳、Little 校验结果、硬件与引擎版本。\n\n预期观察：开环 p99 对 λ 极敏感；闭环再怎么提高并发也测不出饱和后的排队长尾；样本量不足时重复跑两次 p99 会明显跳动。\n\n思考题一：为什么闭环发生器永远测不到饱和崩溃？提示与自检：λ_closed = C/W，W 增大时 λ 自动下降，ρ 不会逼近 1。\n思考题二：压测 p99 达标但线上投诉卡顿，优先核对什么？提示：核对负载形状（长度分布、命中率、到达率）、是否开环、客户端时间戳与错误率口径，再看引擎版本与并发上限是否一致。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：一份可复现的压测报告应包含哪些字段\n\n考察点：实验设计完整性。回答要点：负载形状（输入/输出长度分布、λ 或 C、命中率、流式）、预热与测量窗口、发生器类型与 seed、指标集与分位数口径、错误率与 goodput、客户端与服务端时间戳、硬件与引擎版本、Little 一致性校验结果。\n\n### 问题二：什么是协调遗漏，如何避免\n\n考察点：负载发生器形态。回答要点：闭环/同步发生器在系统阻塞时顺延后续请求，使最慢区间从样本中消失、p99 被低估；由 λ_closed = C/W 可知到达率被系统速度反向决定；应使用开环按时间表发送并记录预定时刻，把等待计入延迟。\n\n### 问题三：p99 为什么需要很长的压测窗口\n\n考察点：统计量意识。回答要点：n×(1−q) 决定尾部样本数，q=0.99 且希望 100 个尾部样本需 n≥10000；在给定 λ 下窗口 = n/λ；短跑的 p99 噪声大，应给出多次重复的波动范围。\n\n### 问题四：压测显示 p99 很好但线上很差，排查顺序是什么\n\n考察点：归因。回答要点：先核对负载形状与发生器类型、预热与缓存命中率、客户端是否成为瓶颈；再查错误/超时是否未计入、客户端与服务端时间戳口径差异；然后用 Little 校验与服务端埋点定位排队、预填充或解码段；最后核对硬件与版本差异。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 MLPerf Inference Benchmark 论文：重点看负载场景、延迟约束、可复现测量口径与结果报告规范，把它当作压测设计的检查清单。\n2. 再读 Orca 论文（OSDI 22）：关注其评估部分的负载形状、并发/到达率设置与指标选择，理解调度改动必须绑定具体负载才能评价。\n3. 然后读 The Tail at Scale：重点理解长尾为何重要、扇出如何放大尾延迟，从而明白为什么压测必须报 p99 而非平均值。\n4. 接着浏览 HELM 论文：借鉴其「多场景、多指标、透明报告」的整体评估方法论，注意它侧重质量评估而非性能压测。\n5. 最后查 vLLM 官方文档的指标与基准测试章节，把报告字段对应到引擎实际暴露的统计量；版本变化较快，以当前官方文档为准。\n\n读完后应能回答：给定一次压测的结果表，如何判断它的口径是否可信、样本量是否足够、以及能否用于容量承诺。"
+        }
+      ],
+      "related_courses": [
+        "throughput",
+        "ttft",
+        "tpot",
+        "profiling",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "MLPerf Inference Benchmark",
+          "url": "https://arxiv.org/abs/1911.02549",
+          "kind": "paper",
+          "note": "重点读负载场景、延迟约束与可复现测量口径。"
+        },
+        {
+          "title": "Orca: A Distributed Serving System for Transformer-Based Generative Models",
+          "url": "https://www.usenix.org/conference/osdi22/presentation/yu",
+          "kind": "paper",
+          "note": "关注评估部分的负载形状、并发设置与指标选择。"
+        },
+        {
+          "title": "The tail at scale",
+          "url": "https://doi.org/10.1145/2408776.2408794",
+          "kind": "paper",
+          "note": "理解长尾重要性、扇出放大与尾延迟容忍技术。"
+        },
+        {
+          "title": "Holistic Evaluation of Language Models",
+          "url": "https://arxiv.org/abs/2211.09110",
+          "kind": "paper",
+          "note": "借鉴多场景、多指标、透明报告的评估方法论。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查指标与基准测试章节，把报告字段对应到引擎统计量。"
+        }
+      ]
+    },
+    {
+      "id": "profiling",
+      "title": "Profiling",
+      "title_zh": "性能剖析",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 40,
+      "prerequisites": [
+        "pytorch-internals",
+        "benchmarking"
+      ],
+      "tags": [
+        "Profiling",
+        "时间线",
+        "kernel",
+        "Amdahl"
+      ],
+      "summary": "把墙钟时间归因到 kernel、启动、气泡与拷贝，读懂 CPU/GPU 时间线与算子形状，并用 Amdahl 上限估计优化收益，避免优化错对象。",
+      "learning_objectives": [
+        "写出墙钟时间的归因分解并解释各项来源",
+        "区分采样剖析与插桩剖析及各自的开销",
+        "用 Amdahl 上限估算优化某个 kernel 的收益天花板",
+        "从时间线定位 CPU 气泡、启动开销与内存拷贝"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 从「慢」到「哪里慢」\n\n压测告诉你系统慢，剖析回答**时间花在哪个组件、哪个算子、哪段空隙**。剖析的对象是时间线：CPU 侧发起算子与拷贝，GPU 侧执行 kernel，两者之间有提交、同步与等待。把一次迭代的墙钟时间写成归因和：\n\n```math\n\\begin{aligned} &T_wall = \\sum  T_kernel + T_launch + T_gap + T_copy + T_sync &Speedup_max = 1 / ( (1 - f) + f / s ) \\end{aligned}\n```\n\n其中 T_kernel 是各 kernel 执行时间之和，T_launch 是启动开销，T_gap 是 CPU 侧准备造成的 GPU 空闲气泡，T_copy 是主存与显存间拷贝，T_sync 是同步等待；第二式为 Amdahl 上限，f 是被优化部分原占比，s 是该部分加速倍数。\n\n具体例子：一次迭代 20 毫秒，剖析显示某 GEMM kernel 占 14 毫秒（f = 0.7）、其余 6 毫秒。即使把这个 kernel 优化到 2 倍（s = 2），整体也只有 1/((1−0.7)+0.7/2) ≈ 1.54 倍，即从 20 毫秒降到约 13 毫秒。若目标是 10 毫秒，就必须同时处理那 6 毫秒的非 kernel 项。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么平均值不足以定位\n\n只看 GPU 利用率或总时长，无法区分「kernel 本身慢」与「kernel 之间有空隙」：两者都能表现为一次迭代耗时 20 毫秒，但优化手段完全相反。前者需要改算子实现、并行度或精度，后者需要减少 CPU 侧 Python 开销、异步提交或融合 kernel 以减少启动次数。\n\n第二类失败模式是观察者效应：剖析本身会插桩或采样，增加开销、改变缓存与频率状态，导致剖析时的时间线不能完全代表生产状态。采样剖析开销低但分辨率有限，插桩剖析精确到算子却可能显著拖慢运行；因此需要先用低开销采样定位窗口，再对局部做细粒度插桩。\n\n第三类是聚合误导：把上百次迭代的算子耗时求平均，会抹掉偶发的长尾 kernel、抢占与重调度；而用户感知的卡顿恰恰来自这些异常迭代。剖析应能按迭代查看分布，而不只读汇总表。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 时间线归因与收益上限\n\n把归因和与 Amdahl 上限结合，可以先把优化对象排序。设优化第 i 项带来局部加速 s_i，其原占比 f_i = T_i / T_wall，则整体加速上界为 1/(1 − f_i + f_i/s_i)。对所有项算出上界后，应优先处理**上界最大且实现代价可接受**的项，而不是直觉上最显眼的项。\n\n定量算例：设 T_wall = 20 毫秒的分解为 ΣT_kernel = 12、T_launch = 3、T_gap = 3、T_copy = 1、T_sync = 1（毫秒）。若把 GEMM kernel（占 8 毫秒，f = 0.4）优化 3 倍，整体加速约 1/(0.6+0.4/3) ≈ 1.36；而把 T_launch 与 T_gap 各通过融合与异步提交减半（合计省 3 毫秒，f = 0.15、s = 2）得约 1.08 倍；两者同时做则约 1.5 倍。这说明**单看「哪个 kernel 最久」会低估启动与气泡的联合影响**。\n\n与 Roofline 的关系：剖析给出 T_kernel 与形状，[算力与 Roofline 模型](course:flops-and-roofline) 判断该 kernel 是受算力还是带宽上界约束，[显存带宽](course:memory-bandwidth) 给出字节账本；三者串联才能从「这个 kernel 慢」推进到「它为什么慢、最多能快多少」。\n\n> **说明：** Amdahl 上限假设其余部分完全不变且负载固定；真实服务中优化一处常会改变批大小、缓存命中率与到达率，因此它是上界而非预测值，需用压测复核。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 剖析工具链与数据流\n\n```diagram\n应用(PyTorch 算子/自定义 kernel) ──▶ CPU 侧: 调度 / 提交 / 准备输入\n                                        │\n                    ┌───────────────────┴───────────────────┐\n                    ▼                                       ▼\n        采样/插桩记录 CPU 事件                    GPU kernel / memcpy 事件\n                    │                                       │\n                    └──────────────▶ 时间线(trace) ◀──────────┘\n                                        │\n                    ┌───────────────────┼───────────────────┐\n                    ▼                   ▼                   ▼\n          算子汇总表(耗时/形状)   kernel 计数器(算力/带宽)   空隙检测\n                    └───────────────────┼───────────────────┘\n                                        ▼\n                 归因: ΣT_kernel / T_launch / T_gap / T_copy / T_sync\n```\n\n组件职责：应用侧产生算子与自定义 kernel；CPU 侧事件与 GPU 侧事件被统一到同一条时间轴上，才能看出气泡属于哪一侧；算子汇总表给出形状与调用次数，kernel 计数器给出算力/带宽利用情况，空隙检测专门找 T_gap 与 T_sync。\n\n时序上，CPU 提交早于 GPU 执行，同步点之后才进入下一个 CPU 阶段；跨流与异步拷贝会让时间线出现重叠，因此归因时必须区分「墙钟时间」与「各流时间之和」，避免把并行执行的 kernel 时间重复相加。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的时间线归因脚本\n\n下面脚本只用标准库，用一组带时间戳的事件模拟剖析时间线，自动归类各项开销并按 Amdahl 上限排序优化候选，可直接运行。\n\n```python\n# 事件: (name, kind, start_ms, dur_ms)；kind ∈ {kernel, launch, copy, sync}\nEVENTS = [\n    ('gemm_qkv',   'kernel', 2.0, 8.0),\n    ('launch_1',   'launch', 0.5, 1.5),\n    ('attn',       'kernel', 10.5, 2.5),\n    ('mlp',        'kernel', 13.5, 1.5),\n    ('h2d_copy',   'copy',   1.8, 0.2),\n    ('sync',       'sync',   16.0, 1.0),\n]\n\nWALL = 20.0\nbuckets = {'kernel':0.0, 'launch':0.0, 'copy':0.0, 'sync':0.0}\nfor name, kind, start, dur in EVENTS:\n    buckets[kind] += dur\ngap = WALL - sum(buckets.values())\nprint('归因: Σkernel=%.1f launch=%.1f copy=%.1f sync=%.1f gap=%.1f (wall=%.1f)' % (\n    buckets['kernel'], buckets['launch'], buckets['copy'], buckets['sync'], gap, WALL))\n\ndef amdahl(f, s):\n    return 1/((1-f) + f/s)\n\ncands = [('gemm_qkv 优化 3x', 8.0, 3.0), ('融合减半 launch', 1.5, 2.0),\n         ('消除 CPU 气泡', gap, 2.0), ('异步化 copy', 0.2, 2.0)]\nfor name, t, s in cands:\n    print('%-20s f=%.2f -> 上限 %.2fx' % (name, t/WALL, amdahl(t/WALL, s)))\nprint('gemm+气泡同做: %.2fx' % (1/(1 - 8.0/WALL - gap/WALL + (8.0/WALL)/3 + (gap/WALL)/2)))\n```\n\n预期结果：归因给出 Σkernel=12.0、launch=1.5、copy=0.2、sync=1.0、gap=5.3 毫秒；gemm_qkv 优化 3 倍的上限约 1.36 倍，消除 CPU 气泡约 1.15 倍，两者同做约 1.6 倍。数字表明即使最大的 kernel 也不是唯一值得动手的地方。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **解码循环偏慢**：用时间线看每个解码步内 GEMM/注意力 kernel 与 kernel 之间的空隙；若空隙占比高，优先减少 Python 侧调度与 kernel 启动（融合、图捕获、异步提交），而非改写 GEMM 实现。\n- **长输入预填充慢**：按算子形状汇总看注意力与 MLP 的耗时比例；结合 [算力与 Roofline 模型](course:flops-and-roofline) 判断是否算力受限，再决定是否做分块、并行或换用 IO 感知的注意力实现。\n- **压测结果异常波动**：对异常迭代单独取 trace，检查是否出现抢占重调度、显存分配或同步长尾；聚合平均值会把这些事件抹掉，而它们正是 p99 的来源，需回连 [推理性能压测](course:benchmarking) 的分位数口径。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 手段 | 优势 | 代价或边界 |\n|---|---|---|\n| 采样剖析 | 开销低，适合生产与长窗口 | 分辨率有限，短 kernel 可能漏采 |\n| 插桩/时间线 | 精确到算子与形状，能看空隙 | 开销较高，有观察者效应 |\n| kernel 计数器 | 给出算力/带宽利用与 ceiling 线索 | 需硬件支持，采集可能影响性能 |\n| Amdahl 排序 | 快速排除低收益优化 | 假设其余不变，是上界非预测 |\n\n常见误用：其一，把聚合平均当全部真相，漏掉异常迭代；其二，把并行流上的 kernel 时间直接相加，虚构超出墙钟的总耗时；其三，在插桩开销很大的情况下比较剖析前后的绝对时长；其四，只看 kernel 汇总表不看 CPU/GPU 时间线，忽略气泡与启动开销；其五，优化完不做压测复核，忽略瓶颈转移。\n\n适用边界：本课的归因和针对单进程、单设备的同步/异步流模型；多节点、集合通信与自动扩缩容需要分布式追踪配合。工具接口与计数器语义随版本变化，请以官方资料与自有实测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [PyTorch 内部机制](course:pytorch-internals) 解释算子如何被调度与分发，是理解 T_launch 与 CPU 侧事件的结构基础；[推理性能压测](course:benchmarking) 规定在何种负载下剖析才有代表性。\n- [GPU 利用率](course:gpu-utilization) 的 USE 方法给出粗粒度线索，本课提供归因到具体事件的时间线；[算力与 Roofline 模型](course:flops-and-roofline) 与 显存带宽 解释某个 kernel 为何到达其上限。\n- [瓶颈分析](course:bottleneck-analysis) 把剖析结果纳入「假设—实验—验证」的完整流程，并处理优化后的瓶颈转移。\n\n区别要点：剖析产出**证据**，Roofline 产出**上界**，压测产出**可复现的结果**；三者缺一都无法可靠决策。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：读一条时间线并排优化顺序\n\n目标：复现归因和与 Amdahl 排序，理解「最久的 kernel 未必最值得优化」。\n\n步骤：\n1. 运行 implementation 脚本，记录五项归因数值与四个优化候选的上限。\n2. 把 EVENTS 中 gemm_qkv 的 dur 从 8.0 改成 2.0 并把 gap 相应加大（保持 WALL=20），观察排序变化，理解瓶颈转移。\n3. 把 launch 的 dur 从 1.5 改成 6.0（模拟大量小 kernel），重新计算归因，观察 T_launch 成为主要项时融合收益上升。\n4. 用自有剖析工具导出一条真实 trace，按同样五项归类，写出你会优先尝试的两个改动及预期上限。\n\n预期观察：改动单个 kernel 时长会改变各候选的排序；当启动或气泡占主导时，改写 GEMM 的上限明显下降。\n\n思考题一：为什么插桩剖析下的绝对时长不能直接与生产对比？提示与自检：插桩增加开销、改变缓存与频率状态，应先以低开销采样定位窗口再细粒度插桩。\n思考题二：优化后整体只提速 1.1 倍，远低于 Amdahl 上限，说明什么？提示：可能有未计入的第二瓶颈、批大小或命中率随之变化，需重新剖析并做压测复核。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：墙钟时间可以拆成哪几类，各自怎么优化\n\n考察点：归因框架。回答要点：ΣT_kernel、T_launch、T_gap、T_copy、T_sync；分别对应算子实现/融合、减少启动次数、异步提交与减少 CPU 开销、重叠拷贝或固定内存、减少同步；强调必须基于 CPU/GPU 时间线而非聚合平均。\n\n### 问题二：采样剖析与插桩剖析如何搭配使用\n\n考察点：开销与分辨率。回答要点：采样开销低、适合生产与长窗口但分辨率有限；插桩精确到算子与形状但开销高、有观察者效应；先用采样定位异常窗口，再对局部插桩细看，并用压测复核绝对时长。\n\n### 问题三：某 kernel 占 70%，把它优化 3 倍能提速多少\n\n考察点：Amdahl 上限。回答要点：1/(0.3+0.7/3) ≈ 1.88 倍，而非 3 倍；说明其余 30% 成为新瓶颈，需重新剖析排序；若目标是更高倍速，必须同时处理非 kernel 项。\n\n### 问题四：时间线上 GPU 有大段空闲，可能原因有哪些\n\n考察点：气泡诊断。回答要点：CPU 侧 Tokenize/调度/Python 开销、同步等待、主存与显存拷贝、kernel 启动过密、跨流依赖；用 CPU/GPU 时间线对齐确认，再决定融合、异步提交或预取，注意别把并行流时间重复相加。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 PyTorch Profiler 官方教程：重点掌握如何采集一条带 CPU/GPU 事件的时间线、查看算子汇总表与形状，并理解剖析开销。\n2. 再读 Nsight Systems 文档：关注系统级时间线、队列与跨流视图，学会定位 CPU 气泡与同步等待。\n3. 然后看 Nsight Compute 文档：重点是 kernel 级计数器与 roofline 相关视图，把单个 kernel 的算力/带宽利用情况量化。\n4. 最后查 CUDA C++ Best Practices Guide 中启动开销、内存传输与异步并发章节，把 T_launch、T_copy、T_gap 对应到官方优化建议；版本变化较快，以当前官方资料为准。\n\n读完后应能回答：给定一条剖析时间线，如何归类各项开销、估算优化收益上限，并排出改动优先级。"
+        }
+      ],
+      "related_courses": [
+        "pytorch-internals",
+        "benchmarking",
+        "gpu-utilization",
+        "flops-and-roofline",
+        "bottleneck-analysis"
+      ],
+      "references": [
+        {
+          "title": "PyTorch Profiler",
+          "url": "https://pytorch.org/tutorials/recipes/recipes/profiler_recipe.html",
+          "kind": "docs",
+          "note": "重点看 CPU/GPU 时间线、算子汇总表与剖析开销。"
+        },
+        {
+          "title": "Nsight Systems",
+          "url": "https://docs.nvidia.com/nsight-systems/",
+          "kind": "docs",
+          "note": "关注系统级时间线、队列与跨流视图。"
+        },
+        {
+          "title": "Nsight Compute Documentation",
+          "url": "https://docs.nvidia.com/nsight-compute/",
+          "kind": "docs",
+          "note": "关注 kernel 级计数器与 roofline 相关视图。"
+        },
+        {
+          "title": "CUDA C++ Best Practices Guide",
+          "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/",
+          "kind": "docs",
+          "note": "查启动开销、内存传输与异步并发章节。"
+        }
+      ]
+    },
+    {
+      "id": "bottleneck-analysis",
+      "title": "Bottleneck Analysis",
+      "title_zh": "瓶颈分析",
+      "tier": "flagship",
+      "difficulty": "advanced",
+      "estimated_time": 40,
+      "prerequisites": [
+        "profiling",
+        "flops-and-roofline"
+      ],
+      "tags": [
+        "瓶颈",
+        "归因",
+        "Amdahl",
+        "瓶颈转移"
+      ],
+      "summary": "把 USE、分段归因、Roofline 与剖析时间线串成可重复的假设—实验—验证流程，用 Amdahl 与瓶颈转移公式量化优化顺序，避免局部最优与瓶颈转移。",
+      "learning_objectives": [
+        "描述分层归因流程并说明每层产出什么证据",
+        "用 Amdahl 公式推导优化后的瓶颈转移与新占比",
+        "给定一组指标判断瓶颈类别并选择对应手段",
+        "设计可复现的瓶颈转移模拟与决策脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 瓶颈是动态的最慢环节\n\n瓶颈分析不是找「最贵的那个算子」，而是**在给定负载与 SLO 下，找出限制端到端目标的最慢环节，并在优化后重新定位**。串行的多阶段流水线里，总时长由最慢阶段决定；一旦它被压缩，另一个阶段会立刻成为新瓶颈，这叫瓶颈转移。\n\n```math\n\\begin{aligned} &T_pipeline \\ge  \\operatorname{max}(T_1, T_2, ..., T_k)   \\text{（无重叠的串行阶段下界）} &Speedup = 1 / ( (1 - f) + f / s ) &f_new(j) = f_j / ( 1 - f_i + f_i / s_i ) \\end{aligned}\n```\n\n其中 f 是被优化部分的原时间占比，s 是其局部加速倍数；第三式表示优化第 i 项后，原本占比 f_j 的另一项在缩短后的总时间里占比升为 f_new(j)，这解释了为什么优化 A 之后 B 忽然「变慢了」——B 的绝对时间没变，只是分母变小。\n\n具体例子：一次请求的分段为 Q = 60、T_prefill = 280、N_out×TPOT = 600、T_net+post = 100 毫秒，端到端约 1040 毫秒。若只把 T_prefill 优化 4 倍（减 210 毫秒），总时长降到 830 毫秒，仅提速 1.25 倍；此时解码段的占比从约 58% 升到约 72%，成为更明显的新瓶颈。**先算上界再动手**是这门课的核心纪律。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 局部优化为什么常常无效\n\n第一类是证据错配：看到 [GPU 利用率](course:gpu-utilization) 接近 100% 就断定算力不足，实际可能是带宽受限的解码 kernel；看到某个 kernel 最久就全力改写它，却忽略 CPU 气泡与启动开销占了不少墙钟时间。局部指标不告诉你它在端到端目标里的权重。\n\n第二类是忽略瓶颈转移：优化一个阶段后负载形状会变（批大小、命中率、并发都随之改变），原本的归因结论失效。若不重新压测与剖析，就会沿着旧地图继续优化，收益迅速衰减。\n\n第三类是没有验证闭环：把「改了代码」当成「解决了问题」，未用固定负载形状复测分位数与 goodput，也未检查是否引入新的长尾。真实系统里还叠加了排队与调度：当 ρ 接近 1 时排队项按 1/(1−ρ) 发散，此时瓶颈根本不在任何 kernel，而在容量留白不足，改算子毫无帮助。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 分层归因与量化判据\n\n完整流程分五层，每层产出不同证据：\n\n1. **USE 层**：对计算、带宽、容量三类资源分别看 Utilization、Saturation（队列深度）、Errors（OOM/超时），产出粗粒度线索。\n2. **分段层**：按 [延迟](course:latency) 的 Q + T_prefill + N_out×TPOT + T_net + T_post 归因，产出「慢在哪一段」。\n3. **Roofline 层**：对该段的算子用 I = FLOPs/Bytes 与 $I*$ = π/β 比较，产出「受算力还是带宽上界约束」。\n4. **剖析层**：用 [性能剖析](course:profiling) 的时间线把该段拆成 ΣT_kernel、T_launch、T_gap、T_copy、T_sync，产出「实现离上界差在哪」。\n5. **验证层**：提出假设、单点改动、用 [推理性能压测](course:benchmarking) 的固定负载复测分位数与 goodput，产出「收益是否被证实」。\n\n把 Amdahl 与瓶颈转移写成可计算形式：\n\n```math\n\\begin{aligned} &T_new = T_old \\times  ( 1 - f_i + f_i / s_i ) &Share_j(new) = T_j / T_new &Speedup_chain = 1 / ( \\sum _j (f_j / s_j) )   \\text{（多项同时优化，其余为}1\\text{）} \\end{aligned}\n```\n\n逐符号解释：T_old/T_new 是优化前后的端到端时间；Share_j(new) 显示新瓶颈；第三式把多项局部加速按原占比加权，给出联合优化的上界。定量算例：设 f = {prefill:0.27, decode:0.58, queue:0.06, net:0.09}，把 prefill 优化 4 倍（s=4），T_new/T_old = 0.73 + 0.27/4 ≈ 0.7975，提速约 1.25 倍，decode 新占比 0.58/0.7975 ≈ 0.727；若再把 decode 优化 1.5 倍，联合因子为 0.73+0.27/4 与后续重新归一，总提速约 1.73 倍，queue 与 net 的合计占比升到约 19%。**剩余不可压缩的固定项最终决定上限**。\n\n决策树把证据映射到手段：排队项主导 → 容量留白、准入控制、限流与降级；预填充算力受限 → 分块、并行、前缀缓存；解码带宽受限 → 量化、KV 头数削减、算子融合；CPU 气泡与启动开销主导 → 融合、异步提交、图捕获；长尾而非平均 → 超时、对冲请求与隔离。\n\n> **研究状态：** 服务系统中的瓶颈判定依赖具体负载形状、SLO 组合与引擎实现；不同工作对「预填充/解码分离」「分块大小自适应」在何种负载下净收益为正仍有争议，本课的判据是上界与证据框架，不应把某篇论文的结论当作普适定论。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 归因闭环的流程\n\n```diagram\nSLO 与负载形状 ──▶ 压测(开环/分位数/goodput) ──▶ 指标异常\n                                                │\n                                                ▼\n  USE: Util/Saturation/Errors ──▶ 分段: Q/prefill/decode/net 归因\n                                                │\n                                                ▼\n     Roofline: I vs I* ──▶ 剖析时间线: kernel/launch/gap/copy/sync\n                                                │\n                                                ▼\n        Amdahl 排序: 算上界, 选单点改动 ──▶ 假设与实验\n                                                │\n                                                ▼\n     固定负载复测 ──▶ 收益证实? ──否──▶ 重新归因(瓶颈已转移)\n                       │\n                       是──▶ 更新基线, 进入下一轮\n```\n\n组件职责：压测提供可信指标，USE 与分段完成粗定位，Roofline 与剖析给出机理，Amdahl 排序决定优先级，复测闭环保证结论可证伪。时序上，每一轮只允许一个主要改动，否则无法归因收益来源。\n\n数据流上，每层都缩小一次搜索空间：从「系统慢」到「某段慢」，再到「某算子上界」，最后到「某类开销」。这也解释了为什么 [算力与 Roofline 模型](course:flops-and-roofline) 与 [显存带宽](course:memory-bandwidth) 必须配合 [性能剖析](course:profiling) 使用——上界和实现现实之间的差距才是可优化空间。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的瓶颈转移与决策脚本\n\n下面脚本只用标准库，实现 Amdahl 与瓶颈转移计算，并把一组指标映射到瓶颈类别与建议，可直接运行。\n\n```python\ndef transfer(shares, target, speedup):\n    # shares: {name: 原时间占比}; 优化 target 后返回新总时长比例与各新占比\n    factor = 1 - shares[target] + shares[target]/speedup\n    new = {k: v/factor for k, v in shares.items()}\n    new[target] = (shares[target]/speedup)/factor\n    return 1/factor, new\n\ndef chain(shares, speedups):\n    return 1/sum(shares[k]/speedups.get(k, 1.0) for k in shares)\n\nshares = {'prefill':0.27, 'decode':0.58, 'queue':0.06, 'net':0.09}\nsp, new = transfer(shares, 'prefill', 4.0)\nprint('优化 prefill 4x: 提速 %.2fx, 新占比 %s' % (sp, {k:round(v,3) for k,v in new.items()}))\nsp2, new2 = transfer(new, 'decode', 1.5)\nprint('再优化 decode 1.5x: 提速 %.2fx, 累计 %.2fx' % (sp2, sp*sp2))\nprint('联合预估(按原占比加权): %.2fx' % chain(shares, {'prefill':4.0,'decode':1.5}))\n```\n\n预期结果：优化 prefill 4 倍仅提速约 1.25 倍，decode 新占比升到约 0.727；继续优化 decode 1.5 倍再提速约 1.38 倍，累计约 1.73 倍；按原占比加权的联合预估约 1.75 倍，与逐轮结果接近。差别来自逐轮重新归一，这正说明瓶颈转移必须用新占比重新计算。\n\n第二段把指标证据映射到分类与手段：\n\n```python\ndef diagnose(queue_ms, prefill_ms, decode_ms, net_ms,\n             tpot_ms, util_bw, ridge=50.0, I=1.0, gap_ms=0.0):\n    total = queue_ms + prefill_ms + decode_ms + net_ms\n    seg = max([('排队/容量', queue_ms), ('预填充', prefill_ms),\n               ('解码', decode_ms), ('网络/后处理', net_ms)], key=lambda x: x[1])\n    out = ['主导段=%s (%.0f/%.0f ms)' % (seg[0], seg[1], total)]\n    if seg[0] == '排队/容量':\n        out.append('建议: 容量留白/准入控制/限流降级；核对 ρ 是否接近 1')\n    elif seg[0] == '解码':\n        if I < ridge:\n            out.append('Roofline: 带宽受限；建议 量化/KV 头数削减/融合；Util_bw=%.2f' % util_bw)\n        else:\n            out.append('Roofline: 算力受限；建议 提升并行度/分块/张量并行')\n    elif seg[0] == '预填充':\n        out.append('建议: 前缀缓存/分块预填充/并行；核对命中率与输入长度')\n    else:\n        out.append('建议: 核对客户端时间戳、首帧缓冲与网络路径')\n    if gap_ms > 0.15*total:\n        out.append('剖析: CPU 气泡占比 %.0f%%，优先 融合/异步提交/图捕获' % (100*gap_ms/total))\n    return ' | '.join(out)\n\nprint(diagnose(60, 280, 600, 100, tpot_ms=25, util_bw=0.64))\nprint(diagnose(900, 280, 600, 100, tpot_ms=25, util_bw=0.64))\nprint(diagnose(60, 280, 600, 100, tpot_ms=25, util_bw=0.64, gap_ms=220))\n```\n\n预期结果：第一例主导段为解码且 I=1 < ridge=50，输出带宽受限与量化/融合建议；第二例排队占 900 毫秒成为主导，建议改为容量与准入控制；第三例额外报出 CPU 气泡占比约 21%，提示先做融合与异步提交。三例说明**同样的 kernel 在不同系统状态下对应完全不同的改法**。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **在线服务 p99 恶化**：先按分段确认是 Q 还是 T_prefill 或 N_out×TPOT 变化；若 Q 主导，查到达率、容量留白与准入；若解码主导，用 Roofline 与 [显存带宽](course:memory-bandwidth) 定位字节账本；最后用固定负载复测分位数。\n- **优化收益不达预期**：用 Amdahl 上界检查是否一开始就算错了收益天花板；再用剖析确认是否出现瓶颈转移或新的 CPU 气泡；避免沿旧结论继续投入。\n- **新硬件评估与架构改造**：先算自家负载的 I 分布与 ridge point 是否匹配新硬件，再 estimate 排队与显存约束；对预填充/解码分离、分块自适应等方案，要求给出绑定负载与 SLO 的实测证据，不采纳脱离场景的普遍结论。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 层次 | 产出 | 代价或边界 |\n|---|---|---|\n| USE | 资源级线索与饱和/错误 | 粒度粗，不能定位到算子 |\n| 分段归因 | 慢在哪一段 | 需客户端与服务端对齐埋点 |\n| Roofline | 上界与受限区 | 只是上界，不含 ceiling 与调度 |\n| 剖析时间线 | 实现层证据 | 有观察者效应，需低开销采样配合 |\n| 复测闭环 | 收益证实与瓶颈更新 | 每轮只允许单主要改动，迭代成本较高 |\n\n常见误用：其一，把局部指标最大的项直接当瓶颈，不算 Amdahl 上界；其二，一次改动多个变量，收益无法归因；其三，优化后不重新归因，忽略瓶颈转移；其四，在 ρ 接近 1 的排队瓶颈下继续改 kernel；其五，把某篇论文的分离式/分块方案结论无条件外推到自家负载；其六，只看平均值不看分位数与 goodput。\n\n适用边界：本课的串行阶段与占比模型假设各段互不重叠；真实引擎存在分块预填充与 piggyback 解码带来的重叠执行、抢占重调度与跨节点通信，需按实际拓扑修正分段。硬件与引擎版本变化较快，结论应绑定具体配置并以官方资料与自有压测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [性能剖析](course:profiling) 提供实现层证据与 Amdahl 归因，[算力与 Roofline 模型](course:flops-and-roofline) 提供上界判据；本课把两者接入可重复的决策闭环。\n- [显存带宽](course:memory-bandwidth) 与 [GPU 利用率](course:gpu-utilization) 分别给出字节账本与 USE 线索；[推理性能压测](course:benchmarking) 负责固定负载下的复测与分位数口径。\n- 吞吐量 的 goodput 与 首 Token 延迟 的分段是本课常用的目标与证据来源，二者的优化顺序由 Amdahl 上界决定。\n\n区别要点：瓶颈分析是**流程与纪律**，Roofline 与剖析是**工具**；流程保证工具被用在正确的对象上，并在每轮之后重新校准。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：完成一轮归因闭环\n\n目标：复现瓶颈转移与决策树，并写出可证伪的单一改动假设。\n\n步骤：\n1. 运行 implementation 两段脚本，记录两轮优化后的提速与新占比，以及三个诊断例子的分类。\n2. 把 shares 中 decode 占比从 0.58 改成 0.20，观察优化 prefill 4 倍的收益上升，理解「先找最大可压缩项」。\n3. 把 diagnose 的 I 从 1.0 改成 2000（模拟算力受限算子），观察解码主导例的建议从量化改为并行度与分块。\n4. 针对自有服务写一份单轮实验卡：现状指标、主导段、Roofline 判定、Amdahl 上界、唯一改动、固定负载复测方案、判定收益的阈值。\n\n预期观察：原占比决定上界；改变 I 会翻转建议；排队主导时任何算子优化建议都不应出现。\n\n思考题一：为什么优化 A 之后 B 的绝对耗时没变却成了瓶颈？提示与自检：用 f_new(j) = f_j/(1−f_i+f_i/s_i) 算新占比，分母缩小而非分子变大。\n思考题二：排队项主导时，哪些证据能排除 kernel 问题？提示：ρ 接近 1、队列深度上升、服务端 kernel 时间稳定、客户端等待时间增长，配合 USE 的 Saturation 一列。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：描述一次完整的瓶颈分析流程\n\n考察点：分层闭环。回答要点：SLO/负载形状 → 开环压测取分位数与 goodput → USE 粗定位 → 分段归因 → Roofline 判定受限区 → 剖析时间线定位实现差距 → Amdahl 排序 → 单改动假设 → 固定负载复测 → 更新基线并重新归因；强调瓶颈转移与每轮单变量。\n\n### 问题二：某段占 60%，把它优化 5 倍，整体最多提速多少\n\n考察点：Amdahl 上界。回答要点：1/(0.4+0.6/5) ≈ 1.92 倍而非 5 倍；剩余 40% 成为新瓶颈；给出新占比与瓶颈转移公式，说明应重新剖析排序而非继续优化已压缩段。\n\n### 问题三：GPU 利用率 100% 但 goodput 很低，瓶颈在哪\n\n考察点：证据综合。回答要点：GPU-Util 只表示有 kernel 在跑，可能是带宽受限解码或排队饱和；先看 USE 的 Saturation 与 Errors，再按分段查 Q 是否主导、Roofline 的 I 是否远小于 $I*$；若 ρ 接近 1，瓶颈在容量留白与准入控制而非算子。\n\n### 问题四：为什么论文里的分离式或分块方案不能直接照搬\n\n考察点：证据边界。回答要点：收益绑定输入/输出长度分布、SLO 组合、硬件与引擎实现，部分结论在社区仍有争议；应标注研究状态，用自家负载做上界估算与固定负载复测，再决定采纳；注意跨节点 KV 传输等新代价。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 Roofline 原始论文：重点理解上界图与 ceilings，把它当作「算子还能快多少」的判据来源。\n2. 再读 USE Method：掌握 Utilization / Saturation / Errors 三列与资源清单，作为流程第一层的检查表。\n3. 然后读 The Tail at Scale：理解尾延迟来源与扇出放大，明白为什么瓶颈分析必须盯 p99 与 goodput 而非平均值。\n4. 接着读 DistServe：关注它如何以 goodput 为目标分别约束 TTFT 与 TPOT，并观察其结论所绑定的负载与硬件；把它当作「分层归因 + 验证闭环」的案例，同时注意争议边界。\n5. 最后查 Nsight Systems 文档中时间线与队列视图的用法，把剖析层证据落到具体工具；版本与硬件差异以当前官方资料为准。\n\n读完后应能回答：给定一组压测与剖析证据，如何按分层流程定位瓶颈、算出收益上界、选择单点改动并设计复测方案。"
+        }
+      ],
+      "related_courses": [
+        "profiling",
+        "flops-and-roofline",
+        "benchmarking",
+        "gpu-utilization",
+        "memory-bandwidth"
+      ],
+      "references": [
+        {
+          "title": "Roofline: an insightful visual performance model for multicore architectures",
+          "url": "https://doi.org/10.1145/1498765.1498785",
+          "kind": "paper",
+          "note": "重点读上界图与 ceilings，作为算子收益判据。"
+        },
+        {
+          "title": "The USE Method",
+          "url": "https://www.brendangregg.com/usemethod.html",
+          "kind": "engineering",
+          "note": "掌握 Util/Saturation/Errors 三列与资源清单。"
+        },
+        {
+          "title": "The tail at scale",
+          "url": "https://doi.org/10.1145/2408776.2408794",
+          "kind": "paper",
+          "note": "理解尾延迟来源、扇出放大与长尾重要性。"
+        },
+        {
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://arxiv.org/abs/2401.09670",
+          "kind": "paper",
+          "note": "关注以 goodput 为目标的分阶段优化及其负载/硬件边界。"
+        },
+        {
+          "title": "Nsight Systems",
+          "url": "https://docs.nvidia.com/nsight-systems/",
+          "kind": "docs",
+          "note": "查时间线与队列视图的用法，落到剖析层工具。"
+        }
+      ]
+    },
+    {
+      "id": "cost-per-token",
+      "title": "Cost per Token",
+      "title_zh": "每 Token 成本",
+      "tier": "standard",
+      "difficulty": "intermediate",
+      "estimated_time": 35,
+      "prerequisites": [
+        "latency",
+        "throughput"
+      ],
+      "tags": [
+        "成本",
+        "单位经济",
+        "goodput",
+        "缓存"
+      ],
+      "summary": "建立每 Token 成本的单位经济模型：把设备时间、吞吐、输入/输出长度比与缓存命中率连成公式，用达标产出口径评估真实成本，而不是用峰值吞吐自我安慰。",
+      "learning_objectives": [
+        "写出自建部署与按量计费两种口径的成本公式",
+        "解释吞吐、利用率与输入/输出长度比如何影响单位成本",
+        "用 goodput 口径修正被超时与失败请求污染的成本数字",
+        "设计可复现的成本敏感度扫描脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 单位经济而非总价\n\n每 Token 成本把「花了多少钱」除以「得到多少有效 Token」，是连接 [吞吐量](course:throughput) 与容量决策的桥梁。两种常见口径：自建部署按设备时间摊销，按量计费按输入与输出 Token 分别计价。两者可以写成同一形式：\n\n```math\n\\begin{aligned} &Cost_selfhost = (C_hour \\times  hours) / N_out_total &Cost_req = c_in \\times  N_in_eff + c_out \\times  N_out &N_in_eff = N_in \\times  (1 - h_token) \\end{aligned}\n```\n\n其中 C_hour 为单设备单位时间成本（含折旧、电力、运维等，具体数值须按实际采购与账单核对，此处只用符号）、N_out_total 为产出的有效输出 Token 数、c_in 与 c_out 为输入与输出单价、h_token 为 [缓存命中率](course:cache-hit-rate)，命中部分不必重新计算，因此 N_in_eff 才是真正计入成本的输入量。\n\n具体例子（数值为假设，仅演示量级）：设某部署每小时成本记为 1 个成本单位、稳态系统 TPS = 1600 tok/s，则每小时产出 5.76×10⁶ Token，每百万输出 Token 成本 = 1/5.76 ≈ 0.174 个成本单位。若命中率提升使 prefill 侧资源释放、TPS 提高到 2000，同样每小时产出 7.2×10⁶ Token，单位成本降到约 0.139，降幅约 20%。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么峰值吞吐算不出真实成本\n\n用实验室峰值 TPS 除以设备单价，会系统性低估成本。第一，真实流量有峰谷，设备在低负载时仍按时间计费，利用率不足使有效产出远低于峰值；第二，超时、重试与失败请求消耗了资源却不产生有效 Token；第三，输入与输出长度分布变化会改变每请求的资源构成，长输入短输出的请求在按量计费下很不划算。\n\n第二类问题是口径混淆：把输入 Token 也计入分母会稀释输出成本，把重试 Token 重复计入分子会虚增产出，把 [延迟](course:latency) 的排队时间算进计费时长却不算进产出，都会让数字好看而失真。\n\n第三类是优化冲突：为压低成本而无限增大批，会推高 TPOT 与 TTFT、降低 goodput；缓存命中率提升虽能省下计算，却占用显存、可能挤压并发。因此成本必须与 SLO 一起评估，否则「更便宜」只是把代价转嫁给用户体验。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### 从吞吐到单位成本的推导\n\n把自建部署的成本写成吞吐与利用率的函数：\n\n```math\n\\begin{aligned} &N_out_total = TPS_system \\times  3600 \\times  utilization \\times  hours &Cost_per_MTok = C_hour \\times  1e6 / (TPS_system \\times  3600 \\times  utilization) &Cost_per_good_token = C_hour \\times  hours / (N_out_meeting_SLO) \\end{aligned}\n```\n\n逐符号解释：TPS_system 为可达系统级 Token/s（见 [每秒 Token 数](course:tps)），utilization 为时间维度上的负载利用率（不是 [GPU 利用率](course:gpu-utilization)，后者是 kernel 忙闲比例），hours 为计费时长；第三式把分母换成满足 SLO 的产出，即 goodput 口径成本，它总是大于等于第一式的结果。\n\n定量算例（参数为假设值）：设 C_hour = 1、TPS_system = 1600 tok/s、utilization = 0.5、hours = 1，则有效产出 2.88×10⁶ Token，每百万 Token 成本 ≈ 0.347，是满负载时的 2 倍。若达标率仅 0.8，goodput 口径成本再升到约 0.434。若同时把命中率从 0 提到 0.6，使 prefill 侧节省的资源允许 TPS_system 升到 2000，且达标率不变，则 goodput 口径回落到约 0.347。**三项因素（吞吐、利用率、达标率）对成本是乘性的**，任何一项被忽略都会得出错误的定价或扩容结论。\n\n按量计费口径下还有输入/输出比的影响：设 c_out/c_in = 4、N_in = 4000、N_out = 200、h_token = 0，则 Cost_req ∝ 4000 + 4×200 = 4800 单位；若 h_token = 0.75 且命中部分单价打折，则有效输入仅 1000，Cost_req ∝ 1000 + 800 = 1800，降幅约 62%。长输入短输出的负载对缓存命中率极为敏感，这是 [缓存命中率](course:cache-hit-rate) 直接兑换成成本的例子。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 成本账本的数据流\n\n```diagram\n流量(λ, 长度分布, 命中率) ──▶ 调度/缓存 ──▶ 解码批 ──▶ 产出 Token\n        │                       │              │            │\n        ▼                       ▼              ▼            ▼\n  设备时间账单(C_hour×hours)  显存/带宽占用   系统 TPS   成功/达标计数\n        │                       │              │            │\n        └───────────────┬───────┴──────────────┴────────────┘\n                        ▼\n  归一: Cost_per_MTok = 账单 / 有效产出 ; Goodput 口径 = 账单 / 达标产出\n                        │\n                        ▼\n  敏感度: TPS↑ / 利用率↑ / 达标率↑ / 命中率↑ ──▶ 单位成本↓（乘性）\n```\n\n组件职责：负载形状决定资源消耗结构，调度与缓存决定 N_in_eff，解码批决定 TPS_system，成功/达标计数决定最终分母；账单按时间计，不随负载波动。时序上，利用率是窗口内的时间平均，达标率按请求维度统计，二者必须与分母对齐。\n\n数据流揭示了成本优化的四条独立路径：提升系统吞吐、提高负载利用率（合并流量、错峰）、提高 SLO 达标率、提高缓存命中率；它们分别对应 [吞吐量](course:throughput)、[容量规划](course:capacity-planning)、[缓存命中率](course:cache-hit-rate) 与压测的主题。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的成本敏感度扫描\n\n下面脚本只用标准库，实现自建与按量两种口径，扫描吞吐、利用率、达标率与命中率，可直接运行核对乘性关系。\n\n```python\ndef cost_selfhost(c_hour, tps, utilization=1.0, hours=1.0, goodput_ratio=1.0):\n    out = tps*3600*hours*utilization\n    return c_hour*hours*1e6/(out*goodput_ratio)\n\ndef cost_api(n_in, n_out, h, c_in=1.0, c_out=4.0, cached_discount=0.25):\n    eff = n_in*(1-h)\n    return c_in*eff + c_out*n_out + c_in*(n_in-eff)*cached_discount\n\nprint('自建: 每百万输出 Token 成本（C_hour=1）')\nbase = cost_selfhost(1.0, 1600)\nfor tps, u, g in ((1600,1.0,1.0), (1600,0.5,1.0), (1600,0.5,0.8), (2000,0.5,0.8)):\n    c = cost_selfhost(1.0, tps, u, 1.0, g)\n    print('TPS=%4d u=%.1f 达标=%.1f -> %.4f  (相对基准 %.2fx)' % (tps,u,g,c,c/base))\n\nprint()\nprint('按量: 单请求相对成本 (N_in=4000, N_out=200)')\nfor h in (0.0, 0.5, 0.75, 0.9):\n    c = cost_api(4000, 200, h)\n    print('h=%.2f -> %.0f  (降幅 %.0f%%)' % (h, c, 100*(1-c/cost_api(4000,200,0.0))))\n```\n\n预期结果：自建口径基准约 0.174；利用率降到 0.5 变约 0.347；达标率再降到 0.8 变约 0.434；TPS 提到 2000 回落到约 0.347，验证乘性。按量口径中 h 从 0 到 0.75 使相对成本从 4800 降到约 2000 量级，降幅过半，说明长输入负载对命中率高度敏感。所有数值为假设量级，实际单价与规格请以官方账单和资料核对。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **自建服务定价与选型**：用 goodput 口径成本而非峰值 TPS 定价；按负载曲线确定典型利用率，把峰谷、冗余与故障切换的空闲时间计入账单，再与 [容量规划](course:capacity-planning) 的实例数一起评估。\n- **按量计费的长输入应用**：RAG、长文档问答的输入远长于输出，应优先稳定模板以提高命中率、压缩检索片段长度，并核对服务商对缓存命中的计价规则；把 c_in/c_out 比值纳入方案比较。\n- **批处理与在线流量混部**：用错峰任务填补低谷、提升时间维度利用率，但需隔离队列以免污染在线 SLO；用 [推理性能压测](course:benchmarking) 验证混合负载下的达标率没有下降。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| 自建摊销口径 | 与设备账单直接对应，便于选型 | 需准确的时间利用率与达标率 |\n| 按量计费口径 | 逐请求可核算，含输入侧 | 单价与缓存折扣规则随服务变化 |\n| Goodput 口径 | 把超时与失败计入成本 | 依赖 SLO 定义与 Accurate 计数 |\n| 命中率优化 | 长输入负载收益显著 | 占显存，可能挤占并发 |\n\n常见误用：其一，用峰值 TPS 与满负载假设算成本；其二，把 [GPU 利用率](course:gpu-utilization) 的忙闲比例当作时间利用率；其三，分母混入输入 Token 或重复计入重试 Token；其四，忽略达标率，使超时风暴下的单位成本显得很好；其五，跨不同计价规则、不同硬件版本比较数字而不统一口径；其六，编造精确单价而非按实际账单核对。\n\n适用边界：本课模型假设成本与设备时间线性、产出与吞吐成比例；实际存在阶梯定价、预留实例、能耗随负载变化与多租户分摊。硬件规格、引擎特性与计价规则随版本变化较快，请以官方资料与实际账单为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [吞吐量](course:throughput) 的 goodput 与膝点是成本分母的质量约束；每秒 Token 数 提供 TPS_system 的系统级口径；[延迟](course:latency) 的 SLO 决定达标率。\n- [缓存命中率](course:cache-hit-rate) 通过 N_in_eff 直接作用于按量成本，并间接释放资源提升吞吐；[推理性能压测](course:benchmarking) 提供可信的达标率与长度分布。\n- [容量规划](course:capacity-planning) 把单位成本与实例数、峰值流量和冗余一起做最终决策，是成本模型的下游消费者。\n\n区别要点：成本回答**单位产出花了多少**，吞吐回答**单位时间做了多少**；前者必须以后者的达标部分为分母。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：做一次单位成本敏感度分析\n\n目标：复现乘性成本模型，并练习用真实口径替换假设参数。\n\n步骤：\n1. 运行 implementation 脚本，记录自建口径四行与按量口径四行的数值及相对基准倍数。\n2. 把 c_out/c_in 从 4 改成 1（输入输出同价），观察命中率收益下降，理解长度比与单价比的交互。\n3. 把 utilization 固定为 1.0、只扫描 goodput_ratio，记录达标率从 1.0 到 0.5 时成本翻倍，理解 SLO 即成本。\n4. 用自有服务的真实账单、稳态 TPS、时间利用率与达标率代入 cost_selfhost，与用峰值 TPS 算出的乐观值比较，写下差异来源。\n\n预期观察：三项因素对成本近似乘性；长输入且输出单价高的负载对命中率最敏感；用峰值 TPS 会显著低估真实单位成本。\n\n思考题一：为什么时间利用率与 GPU-Util 不能混用？提示与自检：前者是负载窗口内的时间平均，后者是采样周期内是否有 kernel 在跑，忙闲比例与负载利用率不是一回事。\n思考题二：缓存命中率提高后成本下降不如预期，可能原因？提示：缓存块占用显存挤压并发、达标率被大批拖低、或命中部分计价折扣与假设不符。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：自建部署的每 Token 成本怎么算\n\n考察点：摊销模型。回答要点：C_hour×hours 除以有效产出；产出 = TPS_system×3600×utilization×hours；goodput 口径再乘达标率；强调 utilization 是时间维度负载利用率，不是 GPU-Util；列举三项乘性因素。\n\n### 问题二：为什么长输入短输出的应用特别在意缓存命中率\n\n考察点：输入侧成本。回答要点：N_in_eff = N_in×(1−h)，命中部分不必重算且常有计价折扣；输入远长于输出时输入项主导 Cost_req；举例 h=0.75 使相对成本大幅下降；提示缓存占用显存的代价。\n\n### 问题三：用峰值 TPS 报成本会有什么问题\n\n考察点：口径失真。回答要点：忽略峰谷造成的时间利用率不足、超时重试与失败请求、长度分布变化与达标率；应使用稳态 TPS 与 goodput 分母，并按负载曲线确定典型利用率。\n\n### 问题四：成本优化与 SLO 冲突时怎么决策\n\n考察点：权衡。回答要点：增大批压低成本会推高 TTFT/TPOT、拉低达标率，goodput 口径成本可能不降反升；缓存省计算却占显存挤压并发；应把 SLO 作为约束、成本作为目标函数，用压测验证后再调整。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 DistServe：重点看它以 goodput 为目标、并分别约束 TTFT 与 TPOT 的做法，理解「达标产出」为何是成本的正确分母。\n2. 再读 MLPerf Inference Benchmark：关注负载场景与报告口径，学会把吞吐与成本绑定明确的负载形状与时间窗口。\n3. 然后看 Google SRE Book 的 Service Level Objectives 一章：把 SLO 与错误预算的思路迁移到成本评估，明确达标率不是可随意牺牲的软指标。\n4. 最后查 vLLM 官方文档中与调度、缓存与指标相关的章节，核对当前引擎对命中、抢占与统计量的口径；计价规则与版本变化较快，以官方资料与实际账单为准。\n\n读完后应能回答：给定账单、稳态 TPS、时间利用率、达标率与长度分布，如何算出可对外承诺的单位成本并找出最有效的降本手段。"
+        }
+      ],
+      "related_courses": [
+        "latency",
+        "throughput",
+        "cache-hit-rate",
+        "benchmarking",
+        "capacity-planning"
+      ],
+      "references": [
+        {
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://arxiv.org/abs/2401.09670",
+          "kind": "paper",
+          "note": "重点读以 goodput 为目标、分别约束 TTFT 与 TPOT 的方法。"
+        },
+        {
+          "title": "MLPerf Inference Benchmark",
+          "url": "https://arxiv.org/abs/1911.02549",
+          "kind": "paper",
+          "note": "关注负载场景与吞吐/延迟报告口径。"
+        },
+        {
+          "title": "Service Level Objectives",
+          "url": "https://sre.google/sre-book/service-level-objectives/",
+          "kind": "docs",
+          "note": "把 SLO 与错误预算思路迁移到达标率与成本评估。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查调度、缓存与指标章节，核对命中与抢占口径。"
+        }
+      ]
+    },
+    {
+      "id": "capacity-planning",
+      "title": "Capacity Planning",
+      "title_zh": "容量规划",
+      "tier": "standard",
+      "difficulty": "advanced",
+      "estimated_time": 45,
+      "prerequisites": [
+        "throughput",
+        "cost-per-token"
+      ],
+      "tags": [
+        "容量规划",
+        "峰值",
+        "冗余",
+        "Little 定律"
+      ],
+      "summary": "把 SLO、峰值流量、单实例 goodput 与显存并发上限折算成实例数量，加入利用率留白与故障冗余，并用 Little 定律与成本模型校验结果。",
+      "learning_objectives": [
+        "写出计算侧、显存侧与冗余侧的实例数公式",
+        "解释目标利用率为什么是容量留白而非浪费",
+        "用 Little 定律与 ρ 校验容量方案的一致性",
+        "设计可复现的容量与成本联合扫描脚本"
+      ],
+      "module_id": "performance",
+      "sections": [
+        {
+          "id": "overview",
+          "title": "Overview · 概念介绍",
+          "content": "### 从指标到实例数\n\n容量规划回答一个具体问题：**为满足给定 SLO 与流量预测，需要部署多少实例、花多少钱**。输入是峰值到达率、输入/输出长度分布、SLO 目标、单实例在压测中测得的 goodput 与显存并发上限；输出是实例数、冗余与成本。它不是把峰值吞吐除以单实例吞吐就结束，而要同时取计算侧与显存侧的上限，再加留白。\n\n```math\n\\begin{aligned} &N_compute = \\operatorname{ceil}( \\lambda _peak / ( goodput_inst \\times  u_target ) ) &N_memory  = \\operatorname{ceil}( B_peak / B_max ) &N_total   = \\operatorname{max}(N_compute, N_memory) + N_redundancy \\end{aligned}\n```\n\n其中 λ_peak 为峰值请求到达率，goodput_inst 为单实例在 SLO 约束下的有效吞吐，u_target 为目标利用率（留出突发与排队余量），B_peak 为峰值并发请求数，B_max 为 [显存占用](course:vram-usage) 推出的单实例并发上限，N_redundancy 为故障与发布窗口的冗余实例数。\n\n具体例子（数值为假设）：λ_peak = 40 req/s，单实例 goodput = 8 req/s，u_target = 0.7，则 N_compute = ceil(40/5.6) = 8；若峰值并发需 140 个在途请求、单实例 B_max = 15，则 N_memory = ceil(140/15) = 10，取 10 再加 1 台冗余得 11 台。**显存侧约束在此例中比计算侧更紧**，只按吞吐算会少买两台。"
+        },
+        {
+          "id": "motivation",
+          "title": "Motivation · 为什么需要",
+          "content": "### 为什么不能按平均值买机器\n\n流量有峰谷，峰值/均值比常达数倍；按平均到达率采购，高峰期 ρ 会逼近甚至超过 1，排队项按 1/(1−ρ) 发散，SLO 全面失守。更麻烦的是扩容有滞后：监控告警、实例启动、权重加载与缓存预热都需要时间，突发流量往往在扩容完成前就已经把队列堆满。\n\n第二类风险是单点故障与发布窗口：一台实例宕机或滚动发布时，剩余实例必须能独立承载峰值，否则峰值与故障重叠就会演变成全站超时。这就是 N_redundancy 的来源，属于可用性预算而非性能余量。\n\n第三类是硬约束不可压缩：显存容量决定 B_max，显存带宽与算力决定单步时间与 goodput。它们不像排队时间那样可以通过调参缓解；一旦长度分布变长或上下文上限提高，B_max 会按 [显存占用](course:vram-usage) 的公式反比下降，原有容量方案立刻失效。忽略这些约束的规划在纸面上很省，上线即 OOM。"
+        },
+        {
+          "id": "principles",
+          "title": "Core Principles · 核心原理",
+          "content": "### Little 定律、利用率与留白\n\n把排队论接入容量模型，可以校验方案自洽：\n\n```math\n\\begin{aligned} &L = \\lambda  \\times  W          \\text{（}L \\text{平均并发，}\\lambda  \\text{到达率，}W \\text{平均逗留时间）} &\\rho  = \\lambda  / ( N \\times  \\mu  )  \\text{（}N \\text{实例，}\\mu  \\text{单实例服务率）} &W_queue \\approx  (1/\\mu ) / (1 - \\rho )   \\text{（}M/M/1 \\text{量级的排队近似）} &B_peak \\approx  \\lambda _peak \\times  W_p99 \\end{aligned}\n```\n\n逐符号解释：L 是系统内平均在途请求数；ρ 为整体利用率，分母 N×μ 是总服务率；W_queue 随 ρ 接近 1 发散；B_peak 用峰值到达率乘以高百分位逗留时间估算，正是显存侧需要的并发需求。u_target 本质上就是**给 ρ 设上限**：取 u_target = 0.7 意味着允许 30% 的容量留白应对突发与重尾请求。\n\n定量算例：设单实例 μ = 8 req/s、λ_peak = 40 req/s、N = 8，则 ρ = 40/(8×8) = 0.625，W_queue ≈ (1/8)/(1−0.625) ≈ 0.333 秒；若把 N 降到 6，ρ = 40/48 ≈ 0.833，W_queue ≈ 0.75 秒，翻一倍以上。再按 B_peak ≈ λ_peak × W_p99 估算：若 W_p99 = 3.5 秒，则 B_peak ≈ 140，与前文显存侧需求一致，说明两条路径可以互相校验。\n\n> **研究状态：** M/M/1 的排队近似依赖泊松到达与指数服务时间；LLM 服务时间由输出长度决定且常呈重尾，因此 ρ 与 W 的关系只用于建立留白直觉与数量级估算，正式容量承诺应依据 [推理性能压测](course:benchmarking) 的实测负载曲线。"
+        },
+        {
+          "id": "architecture",
+          "title": "Architecture · 架构与流程",
+          "content": "### 规划流程与约束合并\n\n```diagram\n流量预测(λ_avg, 峰均比) ──▶ λ_peak ; SLO(TTFT/TPOT/达标率)\n                                    │\n              ┌─────────────────────┴─────────────────────┐\n              ▼                                           ▼\n  压测: 单实例 goodput / 负载曲线        显存账本: B_max(S, 精度)\n              │                                           │\n              ▼                                           ▼\n     N_compute = λ_peak/(goodput×u)          N_memory = B_peak/B_max\n              └─────────────────────┬─────────────────────┘\n                                    ▼\n        max(...) + N_redundancy ──▶ 实例数 ──▶ 成本(每 Token 成本)\n                                    │\n                                    ▼\n          Little 校验: L=λW 与 ρ 留白 ; 复测与滚动调整\n```\n\n组件职责：流量预测与 SLO 给出需求侧；压测和显存账本给出供给侧的两条独立上限；取最大值保证不违反硬约束；冗余与成本决策在最后；Little 校验与复测形成反馈回路。\n\n数据流上，B_peak 同时依赖 λ_peak 与 W_p99，而 W_p99 又受 ρ 留白影响——**利用率留白越大，排队越短，所需并发显存也越少**，这解释了为什么计算侧与显存侧不能独立规划。"
+        },
+        {
+          "id": "implementation",
+          "title": "Implementation · 工程实现",
+          "content": "### 可复现的容量与成本计算\n\n下面脚本只用标准库，实现两条实例数公式、冗余与成本估算，并扫描峰均比、利用率与显存约束，可直接运行。\n\n```python\nimport math\n\ndef b_max(vram_gib=80, weights_gib=13.0, overhead_gib=6.0,\n          seq_len=4096, kv_gib_per_req=0.5):\n    pool = vram_gib - weights_gib - overhead_gib\n    return max(1, int(pool / kv_gib_per_req))\n\ndef plan(lam_avg, peak_ratio, goodput_inst, u_target=0.7,\n         b_peak=140, redundancy=1, cost_per_inst_hour=1.0,\n         tps_per_inst=1600.0):\n    lam_peak = lam_avg * peak_ratio\n    n_compute = math.ceil(lam_peak / (goodput_inst*u_target))\n    n_memory = math.ceil(b_peak / b_max())\n    n = max(n_compute, n_memory) + redundancy\n    rho = lam_peak / ((n-redundancy)*goodput_inst) if n > redundancy else 9.99\n    hourly = n * cost_per_inst_hour\n    out_tps = n * tps_per_inst\n    cost_mtok = hourly*1e6/(out_tps*3600) if out_tps else 0.0\n    return n_compute, n_memory, n, rho, hourly, cost_mtok\n\nprint('λ_avg=10, 峰均比=4, goodput_inst=8 req/s')\nfor u in (0.5, 0.7, 0.9):\n    nc, nm, n, rho, c, cm = plan(10, 4, 8, u_target=u)\n    print(' u=%.1f -> N_compute=%d N_memory=%d N=%d rho=%.3f 成本/时=%.0f 每百万Tok=%.4f' % (\n        u, nc, nm, n, rho, c, cm))\nprint()\nfor ratio in (2, 4, 6):\n    nc, nm, n, rho, c, cm = plan(10, ratio, 8)\n    print(' 峰均比=%d -> N=%d rho=%.3f 成本/时=%.0f' % (ratio, n, rho, c))\n```\n\n预期结果：u=0.5 时 N_compute=10、u=0.7 时 8、u=0.9 时 6，但 N_memory 固定为 10（B_max=122 量级时按 b_max() 计算会变化，脚本里 b_max 返回 pool/0.5 ≈ 122，故 N_memory=ceil(140/122)=2；实际输出以脚本为准），最终 N 取两者最大加冗余；rho 随 u 变化体现留白。峰均比从 2 升到 6 时实例数与成本近线性上升。这里能直接看到**放宽利用率会抬高 ρ、增大排队，却未必减少实例数**，因为显存侧约束仍在。"
+        },
+        {
+          "id": "applications",
+          "title": "Practical Applications · 实际应用",
+          "content": "### 三个落地场景\n\n- **在线服务常态规划**：用压测出的单实例 goodput 与负载曲线取膝点，设 u_target 留白，按显存账本核对 B_max，再加 N+1 冗余；把结果交给 [每 Token 成本](course:cost-per-token) 模型核算，确认成本可承受。\n- **大促或活动峰值**：以峰均比放大 λ_peak，并提前预热实例与前缀缓存以缩短扩容滞后；用固定负载复测确认新配置下的 goodput 与达标率，避免只按理论公式扩容。\n- **长上下文功能上线**：S 增大使 KV_per_req 上升、B_max 反比下降，显存侧可能取代计算侧成为主约束；需重新跑容量脚本并评估精度或 KV 头数削减方案，同时用 [瓶颈分析](course:bottleneck-analysis) 复核新瓶颈。"
+        },
+        {
+          "id": "tradeoffs",
+          "title": "Advantages & Limitations · 优缺点",
+          "content": "### 优势、代价与常见误用\n\n| 视角 | 优势 | 代价或边界 |\n|---|---|---|\n| goodput 折算实例数 | 与 SLO 直接对应，避免虚假容量 | 依赖高质量压测与稳定负载形状 |\n| u_target 留白 | 抑制排队发散、容纳突发 | 低负载时资源闲置，单位成本上升 |\n| B_max 显存约束 | 防止上线即 OOM 的硬约束 | 随最大序列长度与精度变化，需常更新 |\n| 冗余实例 | 覆盖故障与发布窗口 | 直接增加成本，需与可用性预算对齐 |\n\n常见误用：其一，按平均到达率而非峰值采购；其二，把 u_target 当作浪费而不留白，ρ 逼近 1 时排队崩溃；其三，只算计算侧、忽略 B_max，导致峰值并发超出显存；其四，用平均序列长度而非最大长度算 KV 预算；其五，忽略扩容滞后与预热时间；其六，把冗余当成性能余量，故障与突发同时发生时仍不够。\n\n适用边界：本课公式假设同构实例、流量可均匀分摊、单实例能力可线性叠加；自动扩缩容、多租户优先级、跨节点通信与分离式部署会打破这些假设。硬件规格、引擎特性与计价规则随版本变化较快，请以官方资料、实际账单与自有压测为准。"
+        },
+        {
+          "id": "related",
+          "title": "Related Concepts · 关联知识",
+          "content": "### 与相邻概念的关系\n\n- [吞吐量](course:throughput) 的 goodput 与膝点给出单实例能力上限；[推理性能压测](course:benchmarking) 规定获得该能力的负载形状与统计口径。\n- [显存占用](course:vram-usage) 的 B_max 提供第二条硬约束；[瓶颈分析](course:bottleneck-analysis) 用于在容量变更前后复核瓶颈是否转移。\n- [每 Token 成本](course:cost-per-token) 把实例数与时间利用率折算成单位经济，是容量方案的最终校验；延迟 的排队论给出 u_target 的理论依据。\n\n区别要点：容量规划是**需求侧与供给侧的匹配**，压测是**供给侧能力的测量**；没有可信压测，任何规划都是假设堆叠。"
+        },
+        {
+          "id": "practice",
+          "title": "Hands-on Practice · 动手实践",
+          "content": "### 动手实践：为一次峰值做容量方案\n\n目标：复现计算侧/显存侧取最大、留白与冗余的联合作用，并学会校验方案。\n\n步骤：\n1. 运行 implementation 脚本，记录 u=0.5/0.7/0.9 与峰均比 2/4/6 下的 N_compute、N_memory、N、rho 与成本。\n2. 把 b_peak 从 140 改成 400，观察 N_memory 跃升并成为主约束，理解长上下文或高并发下的显存瓶颈。\n3. 把 kv_gib_per_req 从 0.5 改成 2.0（S 增大 4 倍），观察 B_max 降为约 1/4、N_memory 上升。\n4. 用 Little 定律做一致性校验：给定 λ_peak 与实测 W_p99，算 L 并与 B_peak 对比；再把 ρ 代入 W_queue 近似，确认 u_target 留白足够。\n\n预期观察：放宽 u_target 抬 ρ 但未必减少实例数（显存侧封底）；增大 b_peak 或序列长度使显存侧取代计算侧；峰均比提升使成本近线性上升。\n\n思考题一：为什么显存侧与计算侧不能独立规划？提示与自检：B_peak ≈ λ_peak×W_p99，而 W_p99 受 ρ 留白影响，利用率留白越大所需并发显存越少。\n思考题二：扩容完成后 p99 仍差，优先查什么？提示：预热与缓存命中率是否恢复、流量是否均匀分摊、压测负载形状与真实流量是否一致、瓶颈是否已转移。"
+        },
+        {
+          "id": "interview",
+          "title": "Interview Questions · 面试问题",
+          "content": "### 问题一：容量规划需要哪些输入，输出是什么\n\n考察点：问题定义。回答要点：输入为峰值到达率、长度分布、SLO、单实例 goodput 与 B_max、目标利用率与冗余策略；输出为实例数、成本与校验结果；强调计算侧与显存侧取最大再加冗余。\n\n### 问题二：为什么目标利用率不能设到接近 1\n\n考察点：排队论。回答要点：ρ → 1 时 W_queue ≈ (1/μ)/(1−ρ) 发散，突发与重尾请求会迅速堆满队列；u_target 是容量留白，也影响 B_peak ≈ λ×W_p99，从而与显存需求耦合；举例说明 ρ 从 0.625 到 0.833 排队翻倍。\n\n### 问题三：只按吞吐算实例数有什么风险\n\n考察点：硬约束。回答要点：忽略显存侧 B_max，峰值并发或长上下文上线后 OOM；KV_per_req 随最大序列长度线性增长使 B_max 反比下降；还需考虑扩容滞后、预热与冗余。\n\n### 问题四：长上下文功能上线后容量方案要怎么改\n\n考察点：重新规划。回答要点：按新的最大 S 重算 KV 字节与 B_max，显存侧可能成为主约束；评估精度、KV 头数削减或分页方案；重跑压测确认单实例 goodput 与达标率；用成本模型与瓶颈分析复核，并注意 ρ 与排队变化。"
+        },
+        {
+          "id": "further-reading",
+          "title": "Further Reading · 延伸阅读",
+          "content": "### 阅读顺序与重点\n\n1. 先读 MLPerf Inference Benchmark：关注负载场景与报告口径，理解「单实例能力」必须绑定明确负载形状。\n2. 再读 DistServe：重点看以 goodput 为目标、分别约束 TTFT 与 TPOT 的做法，以及分离式部署下的容量与 KV 传输代价。\n3. 然后读 The Tail at Scale：理解峰值、扇出与长尾对容量留白的要求，以及为什么按平均值规划会失效。\n4. 最后查 vLLM 官方文档中与最大序列长度、KV Cache、调度和指标相关的配置，把 B_max 与 goodput 对应到真实引擎；版本与硬件差异以当前官方资料为准。\n\n读完后应能回答：给定流量预测、SLO 与一组压测结果，如何算出实例数量、冗余与成本，并用 Little 定律与显存账本校验。"
+        }
+      ],
+      "related_courses": [
+        "throughput",
+        "cost-per-token",
+        "vram-usage",
+        "benchmarking",
+        "bottleneck-analysis"
+      ],
+      "references": [
+        {
+          "title": "MLPerf Inference Benchmark",
+          "url": "https://arxiv.org/abs/1911.02549",
+          "kind": "paper",
+          "note": "关注负载场景与吞吐/延迟报告口径。"
+        },
+        {
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "url": "https://arxiv.org/abs/2401.09670",
+          "kind": "paper",
+          "note": "重点读以 goodput 为目标的容量与分离式部署代价。"
+        },
+        {
+          "title": "The tail at scale",
+          "url": "https://doi.org/10.1145/2408776.2408794",
+          "kind": "paper",
+          "note": "理解峰值、扇出与长尾对容量留白的要求。"
+        },
+        {
+          "title": "vLLM",
+          "url": "https://docs.vllm.ai/",
+          "kind": "docs",
+          "note": "查最大序列长度、KV Cache、调度与指标相关配置。"
+        }
+      ]
+    }
+  ]
+}

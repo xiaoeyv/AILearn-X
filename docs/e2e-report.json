@@ -1,0 +1,136 @@
+{
+  "generatedAt": "2026-12-16T21:50:50.158Z",
+  "baseUrl": "http://127.0.0.1:<random>",
+  "total": 29,
+  "passed": 29,
+  "failed": 0,
+  "results": [
+    {
+      "name": "首页展示：标题、欢迎区、8 个模块、总进度、数据加载",
+      "status": "pass"
+    },
+    {
+      "name": "首页展示：标题、欢迎区、8 个模块、总进度、数据加载 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "模块导航：首页 → 模块页 → 课程页",
+      "status": "pass"
+    },
+    {
+      "name": "模块导航：首页 → 模块页 → 课程页 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "课程目录定位与无障碍跳转不破坏 hash 路由",
+      "status": "pass"
+    },
+    {
+      "name": "课程目录定位与无障碍跳转不破坏 hash 路由 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "搜索：快捷键、多关键词 AND、中文、空态、键盘 Enter",
+      "status": "pass"
+    },
+    {
+      "name": "搜索：快捷键、多关键词 AND、中文、空态、键盘 Enter / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "收藏、标记已学习与首页联动",
+      "status": "pass"
+    },
+    {
+      "name": "收藏、标记已学习与首页联动 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "个人笔记：自动保存、HTML 转义安全、刷新恢复、切课不丢",
+      "status": "pass"
+    },
+    {
+      "name": "个人笔记：自动保存、HTML 转义安全、刷新恢复、切课不丢 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "深色模式：切换、刷新持久化、浅色恢复",
+      "status": "pass"
+    },
+    {
+      "name": "深色模式：切换、刷新持久化、浅色恢复 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "上一课 / 下一课与首尾边界",
+      "status": "pass"
+    },
+    {
+      "name": "上一课 / 下一课与首尾边界 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "学习进度页与持久化恢复",
+      "status": "pass"
+    },
+    {
+      "name": "学习进度页与持久化恢复 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "全部 120 门课程页面均可渲染（11 节 + 代码 + 流程图 + 内部链接）",
+      "status": "pass"
+    },
+    {
+      "name": "全部 120 门课程页面均可渲染（11 节 + 代码 + 流程图 + 内部链接） / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "模块页与未知路由 404 视图",
+      "status": "pass"
+    },
+    {
+      "name": "模块页与未知路由 404 视图 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "移动端 390px：无横向溢出、抽屉导航、移动目录、TOC 定位",
+      "status": "pass"
+    },
+    {
+      "name": "移动端 390px：无横向溢出、抽屉导航、移动目录、TOC 定位 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "平板 1024px 与 768px：课程页布局无溢出",
+      "status": "pass"
+    },
+    {
+      "name": "平板 1024px 与 768px：课程页布局无溢出 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "离线 file://：bundle 回退加载、课程渲染与搜索",
+      "status": "pass"
+    },
+    {
+      "name": "离线 file://：bundle 回退加载、课程渲染与搜索 / 无控制台错误",
+      "status": "pass"
+    },
+    {
+      "name": "外部网络请求为零",
+      "status": "pass"
+    }
+  ],
+  "screenshots": [
+    "course-dark-desktop.png",
+    "course-light-desktop.png",
+    "course-mobile-menu.png",
+    "course-mobile.png",
+    "course-tablet-1024.png",
+    "course-tablet-768.png",
+    "home-desktop.png",
+    "home-mobile.png",
+    "offline-file-protocol.png"
+  ]
+}
