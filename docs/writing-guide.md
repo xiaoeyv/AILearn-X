@@ -61,3 +61,22 @@
 - [x] 14 `encoder-decoder-architectures`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
 - [x] 15 `decoder-only-architecture`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
 - [x] 16 `residual-and-normalization`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+
+## 6. 模块 02（`inference-optimization`）改写进度
+
+- [x] 01 `inference-pipeline`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 02 `prefill-and-decode` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 03 `kv-cache` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 04 `prompt-caching`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 05 `prefix-caching`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 06 `paged-attention` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 07 `continuous-batching` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 08 `flash-attention`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 09 `speculative-decoding`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 10 `quantization`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 11 `weight-only-quantization`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 12 `activation-quantization`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 13 `tensor-parallelism`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 14 `pipeline-parallelism`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 15 `context-parallelism`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 16 `disaggregated-prefill-decode`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
