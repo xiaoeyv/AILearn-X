@@ -80,3 +80,108 @@
 - [x] 14 `pipeline-parallelism`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
 - [x] 15 `context-parallelism`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
 - [x] 16 `disaggregated-prefill-decode`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+
+## 7. 模块 03（`agent-engineering`）改写进度
+
+- [x] 01 `agent-fundamentals`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 02 `function-calling`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 03 `tool-use` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 04 `model-context-protocol` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 05 `agent-loop` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 06 `planning`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 07 `reflection`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 08 `multi-agent-systems`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 09 `agent-memory`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 10 `context-engineering` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 11 `context-compression`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 12 `harness-engineering` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 13 `agent-evaluation`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 14 `agent-reliability`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 15 `workflow-orchestration`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 16 `error-recovery`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+
+## 8. 模块 04（`rag`）改写进度
+
+- [x] 01 `rag-embeddings`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 02 `vector-databases`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 03 `chunking`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 04 `semantic-search`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 05 `keyword-search`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 06 `hybrid-search` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 07 `rerankers` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 08 `retrieval-pipeline`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 09 `rag-architecture` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 10 `advanced-rag` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 11 `graph-rag`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 12 `retrieval-evaluation` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+
+## 9. 模块 05（`model-training`）改写进度
+
+- [x] 01 `training-data`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 02 `data-cleaning`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 03 `pretraining` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 04 `sft`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 05 `post-training` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 06 `rlhf` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 07 `reward-models`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 08 `ppo` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 09 `dpo` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 10 `grpo`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 11 `lora` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 12 `qlora`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 13 `fine-tuning`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 14 `knowledge-distillation`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 15 `mixture-of-experts`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+
+## 10. 模块 06（`infrastructure`）改写进度
+
+- [x] 01 `python-for-ai`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 02 `pytorch-internals` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 03 `linux-performance`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 04 `gpu-architecture`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 05 `cuda-basics`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 06 `cuda-programming` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 07 `triton`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 08 `distributed-systems`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 09 `nccl` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 10 `rdma`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 11 `distributed-training` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 12 `distributed-inference`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 13 `docker`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 14 `kubernetes`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 15 `grpc`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 16 `high-performance-computing`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+
+## 11. 模块 07（`performance`）改写进度
+
+- [x] 01 `latency`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 02 `ttft`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 03 `tpot`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 04 `tps`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 05 `throughput`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 06 `cache-hit-rate`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 07 `gpu-utilization`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 08 `vram-usage`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 09 `memory-bandwidth`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 10 `flops-and-roofline` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 11 `benchmarking` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 12 `profiling`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 13 `bottleneck-analysis` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 14 `cost-per-token`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 15 `capacity-planning`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+
+## 12. 模块 08（`ai-research`）改写进度
+- [x] 01 `scaling-laws` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 02 `agi`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 03 `open-source-models`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 04 `closed-source-models`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 05 `multimodal-models`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 06 `vision-language-models`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 07 `reasoning-models` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 08 `test-time-compute` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 09 `synthetic-data`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 10 `ai-safety`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 11 `model-collapse`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 12 `benchmark-contamination` (flagship)（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 13 `emerging-architectures`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
+- [x] 14 `paper-reading-method`（已完成 `overview` / `motivation` / `principles` / `architecture` 改写）
